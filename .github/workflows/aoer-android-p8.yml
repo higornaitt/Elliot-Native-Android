@@ -1,0 +1,369 @@
+name: Elliot P8 - AoEr runtime fonts and integration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - name: Prepare NDK and headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sdkmanager "ndk;28.2.13676358"
+          echo "5569703db9ea70e7ed71fd4792369a2d2bd8505cd0de5caa868f1be37dc5c0af  AoEr-main.zip" | sha256sum -c -
+          unzip -q AoEr-main.zip -d p3
+          mkdir -p p3/deps
+          curl -fL --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.368.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h -o p3/deps/vk_mem_alloc.h
+      - name: Adapt Linux platform to Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - p3/AoEr-main/runtime <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace(file, pairs):
+              p = root / "platform" / file
+              s = p.read_text()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      raise RuntimeError(f"{file}: expected exactly one match: {old[:80]!r}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("Patched", file)
+
+          replace("linux.c", [
+              ("    pthread_t t;\n    PlatThreadFn fn;",
+               "    pthread_t t;\n#if defined(__ANDROID__)\n    int completed;\n#endif\n    PlatThreadFn fn;"),
+              ("static void *thread_main(void *p) {",
+               """#if defined(__ANDROID__)
+          static void android_thread_done(void *p) {
+              PlatThread *t = p;
+              __atomic_store_n(&t->completed, 1, __ATOMIC_RELEASE);
+              (void)syscall(SYS_futex, &t->completed, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+          }
+          #endif
+
+          static void *thread_main(void *p) {"""),
+              ("    t->fn(t->arg);\n    background_end();\n    return NULL;",
+               """#if defined(__ANDROID__)
+              pthread_cleanup_push(android_thread_done, t);
+          #endif
+              t->fn(t->arg);
+              background_end();
+          #if defined(__ANDROID__)
+              pthread_cleanup_pop(1);
+          #endif
+              return NULL;"""),
+              ("int plat_thread_join_ns(PlatThread *t, uint64_t ns) {\n    struct timespec at;",
+               """int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+          #if defined(__ANDROID__)
+              const uint64_t start = plat_now_ns();
+              while (!__atomic_load_n(&t->completed, __ATOMIC_ACQUIRE)) {
+                  const uint64_t elapsed = plat_now_ns() - start;
+                  if (elapsed >= ns) return 0;
+                  const uint64_t rem = ns - elapsed;
+                  struct timespec wait = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
+                  if (syscall(SYS_futex, &t->completed, FUTEX_WAIT_PRIVATE, 0, &wait, NULL, 0) == -1 &&
+                      errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+                      /* Avoid spinning if a device disallows this futex operation. */
+                      uint64_t short_wait = rem < 1000000ull ? rem : 1000000ull;
+                      struct timespec pause = {0, (long)short_wait};
+                      nanosleep(&pause, NULL);
+                  }
+              }
+              /* Callback has ended; join also waits for any remaining TLS destructors. */
+              if (pthread_join(t->t, NULL)) return 0;
+              free(t);
+              return 1;
+          #else
+              struct timespec at;"""),
+              ("    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n}",
+               "    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n#endif\n}"),
+              ("    if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;",
+               """#if defined(__ANDROID__)
+              pid_t tid = pthread_gettid_np(th);
+              if (tid <= 0 || sched_getaffinity(tid, sizeof old, &old)) return 0;
+          #else
+              if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
+          #endif"""),
+              ("    if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;",
+               """#if defined(__ANDROID__)
+              if (sched_setaffinity(tid, sizeof set, &set)) return 0;
+          #else
+              if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;
+          #endif""")
+          ])
+          replace("linux_mem.c", [
+              ("        void *frames[32];\n        backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library",
+               """#if !defined(__ANDROID__) || __ANDROID_API__ >= 33
+                  void *frames[32];
+                  backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library
+          #else
+                  // API 29 has no public backtrace API; retain the fatal signal line and default signal action.
+          #endif""")
+          ])
+          replace("linux_sys.c", [
+              ("void plat_heap_trim(void) { malloc_trim(0); }",
+               """void plat_heap_trim(void) {
+          #if defined(__ANDROID__)
+              (void)mallopt(M_PURGE, 0);
+          #else
+              malloc_trim(0);
+          #endif
+          }""")
+          ])
+          PY
+      - name: Prepare portable graphics headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p p3/deps/portable
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd.h -o p3/deps/portable/zstd.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd_errors.h -o p3/deps/portable/zstd_errors.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/Cyan4973/xxHash/v0.8.3/xxhash.h -o p3/deps/portable/xxhash.h
+
+      - name: Adapt renderer for Android API 29
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p8-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              original = p.read_text()
+              s = original
+              for old, new, count in pairs:
+                  if s.count(old) != count:
+                      raise RuntimeError(f"{rel}: expected {count} matches for {old!r}")
+                  s = s.replace(old, new)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(original.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+
+          patch("gfx/nvn/api/nvn_qorder.c", [
+              ("static void signal(const p_signal_event *e)", "static void qorder_signal_event(const p_signal_event *e)", 1),
+              ("signal(nvn_op_payload(h));", "qorder_signal_event(nvn_op_payload(h));", 2),
+          ])
+          patch("gfx/vk/device/vk_guard.c", [
+              ("    void *frames[24];\n", "", 1),
+              ("    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);",
+               "#if !defined(__ANDROID__) || __ANDROID_API__ >= 33\n"
+               "    void *frames[24];\n"
+               "    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);\n"
+               "#else\n"
+               "    /* No public execinfo backtrace API at Android API 29. Keep the guard fatal checks. */\n"
+               "    static const char msg[] = \"[host] GPU guard: native stack unavailable on this API level\\n\";\n"
+               "    (void)!write(2, msg, sizeof msg - 1);\n"
+               "#endif", 1),
+          ])
+          (out / "renderer-patch.diff").write_text("".join(diffs))
+          PY
+      - name: Prepare full runtime headers and generated sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 https://github.com/xiph/opus/archive/refs/tags/v1.5.2.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz | tar -xz -C p3/deps
+          ln -s ../opus-1.5.2/include p3/deps/portable/opus
+          test -f p3/deps/portable/opus/opus.h
+          test -f p3/deps/libvpx-1.15.2/vpx/vpx_decoder.h
+          mkdir -p p8-report p3/generated
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          p = Path("p3/AoEr-main/runtime/core/kernel/kernel_preempt.c")
+          old = p.read_text()
+          s = old
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          once('    g_ap_int = g_ap && strcmp(e, "2") != 0;',
+               '    g_ap_int = g_ap && strcmp(e, "2") != 0;\n#if defined(__ANDROID__)\n    /* Android reserves x18. Keep cooperative scheduling; do not redirect interrupted PCs. */\n    g_ap_int = 0;\n#endif')
+          once('#elif defined(__aarch64__)\n// The AArch64 version.',
+               '#elif defined(__ANDROID__) && defined(__aarch64__)\n/* Unreachable by design; fail closed if a future caller violates that invariant. */\nvoid kern_ap_stub(void) { abort(); }\n#elif defined(__aarch64__)\n// The AArch64 version.')
+          once('int ap_try(RtThread *w) {\n    RtThread *o = w->target;',
+               'int ap_try(RtThread *w) {\n#if defined(__ANDROID__)\n    (void)w;\n    return AP_NONE;\n#endif\n    RtThread *o = w->target;')
+          p.write_text(s)
+          Path("p8-report/android-preempt.diff").write_text("".join(difflib.unified_diff(old.splitlines(True),s.splitlines(True),fromfile="a/runtime/core/kernel/kernel_preempt.c",tofile="b/runtime/core/kernel/kernel_preempt.c")))
+          PY
+          cd p3/AoEr-main
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/build")
+          import build
+          build.set_arch("aarch64")
+          out=Path("../generated")
+          (out/"achievement_events.inc").write_text(build.achievement_events())
+          (out/"defaults.c").write_text(build.defaults_glue(Path("unused"),Path("unused"),True))
+          build.catalog.generate(out/"i18n")
+          (out/"game-id.txt").write_text(build.game_id())
+          PY
+          python3 tools/build/icon.py ../generated/app_icon.c
+      - name: Fix Android runtime headers and embed original fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, hashlib, json
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p8-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              old = p.read_text()
+              s = old
+              for a, b in pairs:
+                  if s.count(a) != 1:
+                      raise RuntimeError(f"{rel}: expected exactly one match: {a!r}")
+                  s = s.replace(a, b, 1)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(old.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+          patch("input/dsu.c", [("#include <netdb.h>", "#include <netdb.h>\n#include <netinet/in.h>")])
+          patch("sdk/ov/ov_aoer.c", [("#include <string.h>", "#include <string.h>\n#include <stdlib.h>")])
+          # NDK r28 rejects #embed. Generate ordinary initializer includes from the exact original TTF bytes.
+          fonts = [("Roboto-Medium.ttf", 100000), ("NotoSansArabic-Medium.ttf", 10000), ("NotoSansDevanagari-Syllables-Medium.ttf", 10000)]
+          manifest = []
+          replacements = []
+          for name, minimum in fonts:
+              p = root / "ui/fonts" / name
+              data = p.read_bytes()
+              if len(data) <= minimum or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+                  raise RuntimeError(f"Invalid or truncated original font: {name}")
+              inc = p.with_name(name + ".inc")
+              inc.write_text("".join(",".join(f"0x{b:02x}" for b in data[i:i+24])+",\n" for i in range(0,len(data),24)))
+              restored = bytes(int(token,16) for token in inc.read_text().replace("\n", "").split(",") if token)
+              if restored != data:
+                  raise RuntimeError(f"Font initializer differs from original: {name}")
+              replacements.append((f'#embed "../fonts/{name}"', f'#include "../fonts/{name}.inc"'))
+              manifest.append({"font":name,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()})
+              print(f"Embedded {name}: {len(data)} bytes, exact match", flush=True)
+          patch("ui/menu/menu_look.cpp", replacements)
+          (out/"android-runtime-patch.diff").write_text("".join(diffs))
+          (out/"font-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          PY
+      - name: Compile all AoEr runtime sources for ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, collections, concurrent.futures, json, hashlib
+          base=pathlib.Path("p3/AoEr-main")
+          root=base/"runtime"
+          deps=pathlib.Path("p3/deps")
+          gen=pathlib.Path("p3/generated")
+          out=pathlib.Path("p8-report")
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p8-objects"
+          obj.mkdir(parents=True,exist_ok=True)
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc=tool/"aarch64-linux-android29-clang"
+          cxx=tool/"aarch64-linux-android29-clang++"
+          ffx=base/"third_party/FidelityFX"
+          includes=sorted({root,*(p.parent for p in root.rglob("*.h"))})
+          includes += [deps,deps/"portable",deps/"SDL3-3.4.18/include",deps/"Vulkan-Headers-1.4.368/include",deps/"libvpx-1.15.2",gen,gen/"i18n"]
+          includes += [ffx/d for d in ("sdk/include","sdk/src/shared","sdk/src/backends/shared","spirv")]
+          gid=(gen/"game-id.txt").read_text().strip()
+          common=["-D_GNU_SOURCE", "-DRT_GAME_ID="+json.dumps(gid), "-fPIC","-O0","-fdeclspec","-fno-strict-aliasing","-march=armv8.2-a+fp16+rcpc+dotprod+crc"]
+          common += ["-I"+str(p) for p in includes]
+          sources=sorted(p for p in root.rglob("*") if p.suffix in (".c",".cpp") and not p.stem.endswith("_win") and not p.stem.startswith("win32"))
+          assert len(sources)==309,len(sources)
+          sources += [gen/"defaults.c",gen/"app_icon.c",*sorted((gen/"i18n").glob("ui_text_*.c"))]
+          assert len(sources)==336,len(sources)
+          def compile_one(src):
+              rel=src.relative_to(root) if src.is_relative_to(root) else pathlib.Path("generated")/src.relative_to(gen)
+              dest=obj/rel.with_suffix(rel.suffix+".o")
+              log=out/rel.with_suffix(rel.suffix+".log")
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              log.parent.mkdir(parents=True,exist_ok=True)
+              cpp=src.suffix==".cpp"
+              cmd=[str(cxx if cpp else cc),"-std=c++17" if cpp else "-std=gnu11",*common,"-c",str(src),"-o",str(dest)]
+              try:
+                  r=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+                  code,output=r.returncode,r.stdout
+              except subprocess.TimeoutExpired as e:
+                  code,output=124,str(e)
+              log.write_text("COMMAND: "+repr(cmd)+"\n"+output)
+              return {"file":str(rel),"status":"PASS" if code==0 else "FAIL","exit":code}
+          results=[]
+          counts=collections.defaultdict(collections.Counter)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              for r in pool.map(compile_one,sources):
+                  results.append(r)
+                  counts[r["file"].split("/")[0]][r["status"]]+=1
+                  print(r["status"],r["file"],flush=True)
+          passed=sum(r["status"]=="PASS" for r in results)
+          lines=[f"PASS {passed}/{len(results)}","","By group:"]
+          lines += [f"{g}: {c['PASS']} PASS, {c['FAIL']} FAIL" for g,c in sorted(counts.items())]
+          lines += ["","Individual results:"]+[r["status"]+" "+r["file"] for r in results]
+          (out/"summary.txt").write_text("\n".join(lines)+"\n")
+          (out/"results.json").write_text(json.dumps(results,indent=2))
+          (out/"source-sha256.txt").write_text(hashlib.file_digest(open("AoEr-main.zip","rb"),"sha256").hexdigest()+"\n")
+          (out/"game-id.txt").write_text(gid+"\n")
+          print("\n".join(lines[:3+len(counts)]),flush=True)
+          for r in results:
+              if r["status"]=="FAIL":
+                  p=out/(r["file"]+".log")
+                  print("=== "+r["file"]+" ===\n"+p.read_text()[-5000:],flush=True)
+          if passed!=len(results):
+              raise SystemExit(1)
+          PY
+      - name: Partial link complete runtime and inventory dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, json, subprocess
+          out=pathlib.Path("p8-report")
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p8-objects"
+          results=json.loads((out/"results.json").read_text())
+          assert len(results)==336 and all(r["status"]=="PASS" for r in results)
+          objects=[obj/(r["file"]+".o") for r in results]
+          assert all(p.is_file() for p in objects)
+          combined=obj/"runtime-combined.o"
+          cmd=[str(tool/"ld.lld"),"-r","-o",str(combined),*map(str,objects)]
+          r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+          (out/"partial-link.log").write_text("COMMAND: "+repr(cmd)+"\n"+r.stdout+"\nEXIT: "+str(r.returncode)+"\n")
+          if r.returncode:
+              print(r.stdout,flush=True)
+              raise SystemExit(r.returncode)
+          def report(name,args):
+              r=subprocess.run([*map(str,args),str(combined)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+              (out/name).write_text(r.stdout)
+              if r.returncode:
+                  raise SystemExit(r.returncode)
+              return r.stdout
+          report("combined-elf.txt",[tool/"llvm-readelf","-h"])
+          symbols=report("undefined-symbols.txt",[tool/"llvm-nm","--undefined-only","--demangle"])
+          report("defined-symbols.txt",[tool/"llvm-nm","--defined-only","--extern-only","--demangle"])
+          (out/"integration-summary.txt").write_text(f"336/336 compiled; full runtime partial relocatable link PASS.\n{len(symbols.splitlines())} external symbol entries remain; final dependency link and Android lifecycle not tested.\nNo APK or game execution.\n")
+          print("Partial runtime link PASS; external symbol entries:",len(symbols.splitlines()))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AoEr-P8-runtime-audit
+          path: p8-report/
+          if-no-files-found: warn
