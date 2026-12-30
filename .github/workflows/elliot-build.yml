@@ -1,4 +1,4 @@
-name: Elliot Native Android P0
+name: Elliot Native Android P0 V2
 on:
   workflow_dispatch:
 
@@ -8,13 +8,17 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -23,6 +27,8 @@ jobs:
       - name: Install Android tools
         shell: bash
         run: |
+          set -euxo pipefail
+          sdkmanager --version
           sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
 
       - name: Build Elliot Native P0
@@ -31,6 +37,7 @@ jobs:
           set -euxo pipefail
           unzip -q Elliot_Native_Android_P0.zip -d probe
           cd probe
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P0.apk"
 
