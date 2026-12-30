@@ -1,0 +1,163 @@
+name: Elliot P4 - AoEr Android compatibility
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - name: Prepare NDK and headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sdkmanager "ndk;28.2.13676358"
+          unzip -q AoEr-main.zip -d p3
+          mkdir -p p3/deps
+          curl -fL --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.368.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h -o p3/deps/vk_mem_alloc.h
+      - name: Adapt Linux platform to Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - p3/AoEr-main/runtime <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace(file, pairs):
+              p = root / "platform" / file
+              s = p.read_text()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      raise RuntimeError(f"{file}: expected exactly one match: {old[:80]!r}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("Patched", file)
+
+          replace("linux.c", [
+              ("    pthread_t t;\n    PlatThreadFn fn;",
+               "    pthread_t t;\n#if defined(__ANDROID__)\n    int completed;\n#endif\n    PlatThreadFn fn;"),
+              ("static void *thread_main(void *p) {",
+               """#if defined(__ANDROID__)
+          static void android_thread_done(void *p) {
+              PlatThread *t = p;
+              __atomic_store_n(&t->completed, 1, __ATOMIC_RELEASE);
+              (void)syscall(SYS_futex, &t->completed, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+          }
+          #endif
+
+          static void *thread_main(void *p) {"""),
+              ("    t->fn(t->arg);\n    background_end();\n    return NULL;",
+               """#if defined(__ANDROID__)
+              pthread_cleanup_push(android_thread_done, t);
+          #endif
+              t->fn(t->arg);
+              background_end();
+          #if defined(__ANDROID__)
+              pthread_cleanup_pop(1);
+          #endif
+              return NULL;"""),
+              ("int plat_thread_join_ns(PlatThread *t, uint64_t ns) {\n    struct timespec at;",
+               """int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+          #if defined(__ANDROID__)
+              const uint64_t start = plat_now_ns();
+              while (!__atomic_load_n(&t->completed, __ATOMIC_ACQUIRE)) {
+                  const uint64_t elapsed = plat_now_ns() - start;
+                  if (elapsed >= ns) return 0;
+                  const uint64_t rem = ns - elapsed;
+                  struct timespec wait = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
+                  if (syscall(SYS_futex, &t->completed, FUTEX_WAIT_PRIVATE, 0, &wait, NULL, 0) == -1 &&
+                      errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+                      /* Avoid spinning if a device disallows this futex operation. */
+                      uint64_t short_wait = rem < 1000000ull ? rem : 1000000ull;
+                      struct timespec pause = {0, (long)short_wait};
+                      nanosleep(&pause, NULL);
+                  }
+              }
+              /* Callback has ended; join also waits for any remaining TLS destructors. */
+              if (pthread_join(t->t, NULL)) return 0;
+              free(t);
+              return 1;
+          #else
+              struct timespec at;"""),
+              ("    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n}",
+               "    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n#endif\n}"),
+              ("    if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;",
+               """#if defined(__ANDROID__)
+              pid_t tid = pthread_gettid_np(th);
+              if (tid <= 0 || sched_getaffinity(tid, sizeof old, &old)) return 0;
+          #else
+              if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
+          #endif"""),
+              ("    if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;",
+               """#if defined(__ANDROID__)
+              if (sched_setaffinity(tid, sizeof set, &set)) return 0;
+          #else
+              if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;
+          #endif""")
+          ])
+          replace("linux_mem.c", [
+              ("        void *frames[32];\n        backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library",
+               """#if !defined(__ANDROID__) || __ANDROID_API__ >= 33
+                  void *frames[32];
+                  backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library
+          #else
+                  // API 29 has no public backtrace API; retain the fatal signal line and default signal action.
+          #endif""")
+          ])
+          replace("linux_sys.c", [
+              ("void plat_heap_trim(void) { malloc_trim(0); }",
+               """void plat_heap_trim(void) {
+          #if defined(__ANDROID__)
+              (void)mallopt(M_PURGE, 0);
+          #else
+              malloc_trim(0);
+          #endif
+          }""")
+          ])
+          PY
+      - name: Compile real AoEr modules for ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p p4-report
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("p3/AoEr-main/runtime")
+          deps = pathlib.Path("p3/deps")
+          out = pathlib.Path("p4-report")
+          cc = pathlib.Path(os.environ["ANDROID_HOME"]) / "ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          assert root.is_dir() and cc.is_file()
+          includes = sorted({root, *(p.parent for p in root.rglob("*.h"))})
+          includes += [deps, deps / "SDL3-3.4.18/include", deps / "Vulkan-Headers-1.4.368/include"]
+          args = [str(cc), "-std=gnu11", "-D_GNU_SOURCE", "-fPIC", "-O0", "-march=armv8.2-a+fp16+rcpc+dotprod+crc"]
+          args += ["-I" + str(p) for p in includes]
+          sources = sorted((root / "platform").glob("linux*.c"))
+          sources += [root / "platform/common.c", root / "gfx/vk/device/vk_gpu_check.c", root / "gfx/vk/device/vk_device.c"]
+          results = []
+          for src in sources:
+              log = subprocess.run(args + ["-c", str(src), "-o", str(out / (src.stem + ".o"))], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              (out / (src.stem + ".log")).write_text(log.stdout)
+              line = ("PASS" if log.returncode == 0 else "FAIL") + " " + str(src.relative_to(root))
+              print(line, flush=True)
+              results.append(line)
+              if log.returncode:
+                  print(log.stdout, flush=True)
+          (out / "summary.txt").write_text("\n".join(results) + "\n")
+          if any(s.startswith("FAIL") for s in results):
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AoEr-P4-audit
+          path: p4-report/
+          if-no-files-found: warn
