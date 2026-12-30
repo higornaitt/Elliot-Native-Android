@@ -1,0 +1,685 @@
+name: Elliot P10B - Authorized NUP reader and APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - name: Prepare NDK and headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sdkmanager "ndk;28.2.13676358"
+          echo "5569703db9ea70e7ed71fd4792369a2d2bd8505cd0de5caa868f1be37dc5c0af  AoEr-main.zip" | sha256sum -c -
+          unzip -q AoEr-main.zip -d p3
+          mkdir -p p3/deps
+          curl -fL --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.368.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h -o p3/deps/vk_mem_alloc.h
+      - name: Adapt Linux platform to Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - p3/AoEr-main/runtime <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace(file, pairs):
+              p = root / "platform" / file
+              s = p.read_text()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      raise RuntimeError(f"{file}: expected exactly one match: {old[:80]!r}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("Patched", file)
+
+          replace("linux.c", [
+              ("    pthread_t t;\n    PlatThreadFn fn;",
+               "    pthread_t t;\n#if defined(__ANDROID__)\n    int completed;\n#endif\n    PlatThreadFn fn;"),
+              ("static void *thread_main(void *p) {",
+               """#if defined(__ANDROID__)
+          static void android_thread_done(void *p) {
+              PlatThread *t = p;
+              __atomic_store_n(&t->completed, 1, __ATOMIC_RELEASE);
+              (void)syscall(SYS_futex, &t->completed, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+          }
+          #endif
+
+          static void *thread_main(void *p) {"""),
+              ("    t->fn(t->arg);\n    background_end();\n    return NULL;",
+               """#if defined(__ANDROID__)
+              pthread_cleanup_push(android_thread_done, t);
+          #endif
+              t->fn(t->arg);
+              background_end();
+          #if defined(__ANDROID__)
+              pthread_cleanup_pop(1);
+          #endif
+              return NULL;"""),
+              ("int plat_thread_join_ns(PlatThread *t, uint64_t ns) {\n    struct timespec at;",
+               """int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+          #if defined(__ANDROID__)
+              const uint64_t start = plat_now_ns();
+              while (!__atomic_load_n(&t->completed, __ATOMIC_ACQUIRE)) {
+                  const uint64_t elapsed = plat_now_ns() - start;
+                  if (elapsed >= ns) return 0;
+                  const uint64_t rem = ns - elapsed;
+                  struct timespec wait = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
+                  if (syscall(SYS_futex, &t->completed, FUTEX_WAIT_PRIVATE, 0, &wait, NULL, 0) == -1 &&
+                      errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+                      /* Avoid spinning if a device disallows this futex operation. */
+                      uint64_t short_wait = rem < 1000000ull ? rem : 1000000ull;
+                      struct timespec pause = {0, (long)short_wait};
+                      nanosleep(&pause, NULL);
+                  }
+              }
+              /* Callback has ended; join also waits for any remaining TLS destructors. */
+              if (pthread_join(t->t, NULL)) return 0;
+              free(t);
+              return 1;
+          #else
+              struct timespec at;"""),
+              ("    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n}",
+               "    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n#endif\n}"),
+              ("    if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;",
+               """#if defined(__ANDROID__)
+              pid_t tid = pthread_gettid_np(th);
+              if (tid <= 0 || sched_getaffinity(tid, sizeof old, &old)) return 0;
+          #else
+              if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
+          #endif"""),
+              ("    if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;",
+               """#if defined(__ANDROID__)
+              if (sched_setaffinity(tid, sizeof set, &set)) return 0;
+          #else
+              if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;
+          #endif""")
+          ])
+          replace("linux_mem.c", [
+              ("        void *frames[32];\n        backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library",
+               """#if !defined(__ANDROID__) || __ANDROID_API__ >= 33
+                  void *frames[32];
+                  backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library
+          #else
+                  // API 29 has no public backtrace API; retain the fatal signal line and default signal action.
+          #endif""")
+          ])
+          replace("linux_sys.c", [
+              ("void plat_heap_trim(void) { malloc_trim(0); }",
+               """void plat_heap_trim(void) {
+          #if defined(__ANDROID__)
+              (void)mallopt(M_PURGE, 0);
+          #else
+              malloc_trim(0);
+          #endif
+          }""")
+          ])
+          PY
+      - name: Prepare portable graphics headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p p3/deps/portable
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd.h -o p3/deps/portable/zstd.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd_errors.h -o p3/deps/portable/zstd_errors.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/Cyan4973/xxHash/v0.8.3/xxhash.h -o p3/deps/portable/xxhash.h
+
+      - name: Adapt renderer for Android API 29
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p9-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              original = p.read_text()
+              s = original
+              for old, new, count in pairs:
+                  if s.count(old) != count:
+                      raise RuntimeError(f"{rel}: expected {count} matches for {old!r}")
+                  s = s.replace(old, new)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(original.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+
+          patch("gfx/nvn/api/nvn_qorder.c", [
+              ("static void signal(const p_signal_event *e)", "static void qorder_signal_event(const p_signal_event *e)", 1),
+              ("signal(nvn_op_payload(h));", "qorder_signal_event(nvn_op_payload(h));", 2),
+          ])
+          patch("gfx/vk/device/vk_guard.c", [
+              ("    void *frames[24];\n", "", 1),
+              ("    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);",
+               "#if !defined(__ANDROID__) || __ANDROID_API__ >= 33\n"
+               "    void *frames[24];\n"
+               "    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);\n"
+               "#else\n"
+               "    /* No public execinfo backtrace API at Android API 29. Keep the guard fatal checks. */\n"
+               "    static const char msg[] = \"[host] GPU guard: native stack unavailable on this API level\\n\";\n"
+               "    (void)!write(2, msg, sizeof msg - 1);\n"
+               "#endif", 1),
+          ])
+          (out / "renderer-patch.diff").write_text("".join(diffs))
+          PY
+      - name: Prepare full runtime headers and generated sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 https://github.com/xiph/opus/archive/refs/tags/v1.5.2.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz | tar -xz -C p3/deps
+          ln -s ../opus-1.5.2/include p3/deps/portable/opus
+          test -f p3/deps/portable/opus/opus.h
+          test -f p3/deps/libvpx-1.15.2/vpx/vpx_decoder.h
+          mkdir -p p9-report p3/generated
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          p = Path("p3/AoEr-main/runtime/core/kernel/kernel_preempt.c")
+          old = p.read_text()
+          s = old
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          once('    g_ap_int = g_ap && strcmp(e, "2") != 0;',
+               '    g_ap_int = g_ap && strcmp(e, "2") != 0;\n#if defined(__ANDROID__)\n    /* Android reserves x18. Keep cooperative scheduling; do not redirect interrupted PCs. */\n    g_ap_int = 0;\n#endif')
+          once('#elif defined(__aarch64__)\n// The AArch64 version.',
+               '#elif defined(__ANDROID__) && defined(__aarch64__)\n/* Unreachable by design; fail closed if a future caller violates that invariant. */\nvoid kern_ap_stub(void) { abort(); }\n#elif defined(__aarch64__)\n// The AArch64 version.')
+          once('int ap_try(RtThread *w) {\n    RtThread *o = w->target;',
+               'int ap_try(RtThread *w) {\n#if defined(__ANDROID__)\n    (void)w;\n    return AP_NONE;\n#endif\n    RtThread *o = w->target;')
+          p.write_text(s)
+          Path("p9-report/android-preempt.diff").write_text("".join(difflib.unified_diff(old.splitlines(True),s.splitlines(True),fromfile="a/runtime/core/kernel/kernel_preempt.c",tofile="b/runtime/core/kernel/kernel_preempt.c")))
+          PY
+          cd p3/AoEr-main
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/build")
+          import build
+          build.set_arch("aarch64")
+          out=Path("../generated")
+          (out/"achievement_events.inc").write_text(build.achievement_events())
+          (out/"defaults.c").write_text(build.defaults_glue(Path("unused"),Path("unused"),True))
+          build.catalog.generate(out/"i18n")
+          (out/"game-id.txt").write_text(build.game_id())
+          PY
+          python3 tools/build/icon.py ../generated/app_icon.c
+      - name: Fix Android runtime headers and embed original fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, hashlib, json
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p9-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              old = p.read_text()
+              s = old
+              for a, b in pairs:
+                  if s.count(a) != 1:
+                      raise RuntimeError(f"{rel}: expected exactly one match: {a!r}")
+                  s = s.replace(a, b, 1)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(old.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+          patch("input/dsu.c", [("#include <netdb.h>", "#include <netdb.h>\n#include <netinet/in.h>")])
+          patch("sdk/ov/ov_aoer.c", [("#include <string.h>", "#include <string.h>\n#include <stdlib.h>")])
+          # NDK r28 rejects #embed. Generate ordinary initializer includes from the exact original TTF bytes.
+          fonts = [("Roboto-Medium.ttf", 100000), ("NotoSansArabic-Medium.ttf", 10000), ("NotoSansDevanagari-Syllables-Medium.ttf", 10000)]
+          manifest = []
+          replacements = []
+          for name, minimum in fonts:
+              p = root / "ui/fonts" / name
+              data = p.read_bytes()
+              if len(data) <= minimum or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+                  raise RuntimeError(f"Invalid or truncated original font: {name}")
+              inc = p.with_name(name + ".inc")
+              inc.write_text("".join(",".join(f"0x{b:02x}" for b in data[i:i+24])+",\n" for i in range(0,len(data),24)))
+              restored = bytes(int(token,16) for token in inc.read_text().replace("\n", "").split(",") if token)
+              if restored != data:
+                  raise RuntimeError(f"Font initializer differs from original: {name}")
+              replacements.append((f'#embed "../fonts/{name}"', f'#include "../fonts/{name}.inc"'))
+              manifest.append({"font":name,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()})
+              print(f"Embedded {name}: {len(data)} bytes, exact match", flush=True)
+          patch("ui/menu/menu_look.cpp", replacements)
+          (out/"android-runtime-patch.diff").write_text("".join(diffs))
+          (out/"font-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          PY
+      - name: Adapt original NUP reader to authorized SAF descriptor
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('p3/AoEr-main/runtime/platform/linux_fs.c')
+          s = p.read_text()
+          patches = [('// ---- files\n', '// ---- files\n\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n/* The only virtual path supported is the single user-selected read-only NUP.\n * The registration owns a duplicate until process exit (the Pack is cached).\n * No pathname lookup of the provider\'s private file is necessary. */\nstatic const char elliot_saf_path[] = "/__elliot_saf__/game.nup";\nstatic int elliot_saf_fd = -1;\nstatic int elliot_saf_match(const char *path) {\n    return path && !strcmp(path, elliot_saf_path);\n}\n__attribute__((visibility("default")))\nint plat_android_register_nup_fd(int fd) {\n    if (elliot_saf_fd >= 0) { errno = EBUSY; return 0; }\n    int flags = fcntl(fd, F_GETFL);\n    if (flags < 0) return 0;\n    if ((flags & O_ACCMODE) != O_RDONLY) { errno = EACCES; return 0; }\n    struct stat st;\n    if (fstat(fd, &st)) return 0;\n    if (!S_ISREG(st.st_mode)) { errno = EINVAL; return 0; }\n    unsigned char magic[4];\n    ssize_t got;\n    do { got = pread(fd, magic, sizeof magic, 0); } while (got < 0 && errno == EINTR);\n    if (got < 0) return 0;\n    if (got != sizeof magic || memcmp(magic, "NUP\\x01", 4)) { errno = EINVAL; return 0; }\n    int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n    if (dupfd < 0) return 0;\n    elliot_saf_fd = dupfd;\n    return 1;\n}\nstatic int elliot_saf_stat(struct stat *st) {\n    if (elliot_saf_fd < 0) { errno = EBADF; return -1; }\n    return fstat(elliot_saf_fd, st);\n}\nstatic int elliot_saf_dup(void) {\n    if (elliot_saf_fd < 0) { errno = EBADF; return -1; }\n    return fcntl(elliot_saf_fd, F_DUPFD_CLOEXEC, 0);\n}\n#endif\n'), ('int plat_file_exists(const char *path) {\n    struct stat st;', 'int plat_file_exists(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return !elliot_saf_stat(&st) && S_ISREG(st.st_mode);\n#endif'), ('int64_t plat_file_size(const char *path) {\n    struct stat st;', 'int64_t plat_file_size(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return elliot_saf_stat(&st) ? -1 : (int64_t)st.st_size;\n#endif'), ('uint64_t plat_path_write_time(const char *path) {\n    struct stat st;', 'uint64_t plat_path_write_time(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return elliot_saf_stat(&st) ? 0 : (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec;\n#endif'), ('PlatFile *plat_file_open(const char *path) {\n    int fd = open(path, O_RDONLY | O_CLOEXEC);', 'PlatFile *plat_file_open(const char *path) {\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    int fd = elliot_saf_match(path) ? elliot_saf_dup() : open(path, O_RDONLY | O_CLOEXEC);\n#else\n    int fd = open(path, O_RDONLY | O_CLOEXEC);\n#endif'), ('PlatFile *plat_file_open_unbuffered(const char *path) {\n    int fd', 'PlatFile *plat_file_open_unbuffered(const char *path) {\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) { errno = EOPNOTSUPP; return NULL; }\n#endif\n    int fd')]
+          for old, new in patches:
+              if s.count(old) != 1:
+                  raise RuntimeError('Expected one source match: '+old[:100])
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print('SAF read-only descriptor adapter applied')
+          PY
+      - name: Compile all AoEr runtime sources for ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, collections, concurrent.futures, json, hashlib
+          base=pathlib.Path("p3/AoEr-main")
+          root=base/"runtime"
+          deps=pathlib.Path("p3/deps")
+          gen=pathlib.Path("p3/generated")
+          out=pathlib.Path("p9-report")
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p9-objects"
+          obj.mkdir(parents=True,exist_ok=True)
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc=tool/"aarch64-linux-android29-clang"
+          cxx=tool/"aarch64-linux-android29-clang++"
+          ffx=base/"third_party/FidelityFX"
+          includes=sorted({root,*(p.parent for p in root.rglob("*.h"))})
+          includes += [deps,deps/"portable",deps/"SDL3-3.4.18/include",deps/"Vulkan-Headers-1.4.368/include",deps/"libvpx-1.15.2",gen,gen/"i18n"]
+          includes += [ffx/d for d in ("sdk/include","sdk/src/shared","sdk/src/backends/shared","spirv")]
+          gid=(gen/"game-id.txt").read_text().strip()
+          common=["-D_GNU_SOURCE", "-DRT_GAME_ID="+json.dumps(gid), "-fPIC","-O0","-fdeclspec","-fno-strict-aliasing","-march=armv8.2-a+fp16+rcpc+dotprod+crc"]
+          common += ["-I"+str(p) for p in includes]
+          sources=sorted(p for p in root.rglob("*") if p.suffix in (".c",".cpp") and not p.stem.endswith("_win") and not p.stem.startswith("win32"))
+          assert len(sources)==309,len(sources)
+          sources += [gen/"defaults.c",gen/"app_icon.c",*sorted((gen/"i18n").glob("ui_text_*.c"))]
+          assert len(sources)==336,len(sources)
+          def compile_one(src):
+              rel=src.relative_to(root) if src.is_relative_to(root) else pathlib.Path("generated")/src.relative_to(gen)
+              dest=obj/rel.with_suffix(rel.suffix+".o")
+              log=out/rel.with_suffix(rel.suffix+".log")
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              log.parent.mkdir(parents=True,exist_ok=True)
+              cpp=src.suffix==".cpp"
+              cmd=[str(cxx if cpp else cc),"-std=c++17" if cpp else "-std=gnu11",*common,"-c",str(src),"-o",str(dest)]
+              try:
+                  r=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+                  code,output=r.returncode,r.stdout
+              except subprocess.TimeoutExpired as e:
+                  code,output=124,str(e)
+              log.write_text("COMMAND: "+repr(cmd)+"\n"+output)
+              return {"file":str(rel),"status":"PASS" if code==0 else "FAIL","exit":code}
+          results=[]
+          counts=collections.defaultdict(collections.Counter)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              for r in pool.map(compile_one,sources):
+                  results.append(r)
+                  counts[r["file"].split("/")[0]][r["status"]]+=1
+                  print(r["status"],r["file"],flush=True)
+          passed=sum(r["status"]=="PASS" for r in results)
+          lines=[f"PASS {passed}/{len(results)}","","By group:"]
+          lines += [f"{g}: {c['PASS']} PASS, {c['FAIL']} FAIL" for g,c in sorted(counts.items())]
+          lines += ["","Individual results:"]+[r["status"]+" "+r["file"] for r in results]
+          (out/"summary.txt").write_text("\n".join(lines)+"\n")
+          (out/"results.json").write_text(json.dumps(results,indent=2))
+          (out/"source-sha256.txt").write_text(hashlib.file_digest(open("AoEr-main.zip","rb"),"sha256").hexdigest()+"\n")
+          (out/"game-id.txt").write_text(gid+"\n")
+          print("\n".join(lines[:3+len(counts)]),flush=True)
+          for r in results:
+              if r["status"]=="FAIL":
+                  p=out/(r["file"]+".log")
+                  print("=== "+r["file"]+" ===\n"+p.read_text()[-5000:],flush=True)
+          if passed!=len(results):
+              raise SystemExit(1)
+          PY
+      - name: Partial link complete runtime and inventory dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, json, subprocess
+          out=pathlib.Path("p9-report")
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p9-objects"
+          results=json.loads((out/"results.json").read_text())
+          assert len(results)==336 and all(r["status"]=="PASS" for r in results)
+          objects=[obj/(r["file"]+".o") for r in results]
+          assert all(p.is_file() for p in objects)
+          combined=obj/"runtime-combined.o"
+          cmd=[str(tool/"ld.lld"),"-r","-o",str(combined),*map(str,objects)]
+          r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+          (out/"partial-link.log").write_text("COMMAND: "+repr(cmd)+"\n"+r.stdout+"\nEXIT: "+str(r.returncode)+"\n")
+          if r.returncode:
+              print(r.stdout,flush=True)
+              raise SystemExit(r.returncode)
+          def report(name,args):
+              r=subprocess.run([*map(str,args),str(combined)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+              (out/name).write_text(r.stdout)
+              if r.returncode:
+                  raise SystemExit(r.returncode)
+              return r.stdout
+          report("combined-elf.txt",[tool/"llvm-readelf","-h"])
+          symbols=report("undefined-symbols.txt",[tool/"llvm-nm","--undefined-only","--demangle"])
+          report("defined-symbols.txt",[tool/"llvm-nm","--defined-only","--extern-only","--demangle"])
+          (out/"integration-summary.txt").write_text(f"336/336 compiled; full runtime partial relocatable link PASS.\n{len(symbols.splitlines())} external symbol entries remain; final dependency link and Android lifecycle not tested.\nNo APK or game execution.\n")
+          print("Partial runtime link PASS; external symbol entries:",len(symbols.splitlines()))
+          PY
+
+      - name: Build real Android dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p p9-report
+          exec > >(tee "$GITHUB_WORKSPACE/p9-report/dependencies.log") 2>&1
+          sdkmanager "cmake;3.22.1"
+          N="$ANDROID_HOME/ndk/28.2.13676358"
+          T="$N/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          C="$ANDROID_HOME/cmake/3.22.1/bin"
+          D="$GITHUB_WORKSPACE/p3/deps"
+          B="$RUNNER_TEMP/p9-deps"
+          mkdir -p "$B" "$B/lib" "$B/licenses"
+          curl -fL --retry 3 https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz | tar -xz -C "$D"
+          common=(-G Ninja "-DCMAKE_MAKE_PROGRAM=$C/ninja" "-DCMAKE_TOOLCHAIN_FILE=$N/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+          "$C/cmake" -S "$D/SDL3-3.4.18" -B "$B/sdl" "${common[@]}" -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          "$C/cmake" --build "$B/sdl" --parallel 2
+          "$C/cmake" -S "$D/opus-1.5.2" -B "$B/opus" "${common[@]}" -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
+          "$C/cmake" --build "$B/opus" --parallel 2
+          "$C/cmake" -S "$D/zstd-1.5.7/build/cmake" -B "$B/zstd" "${common[@]}" -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_BUILD_CONTRIB=OFF
+          "$C/cmake" --build "$B/zstd" --parallel 2
+          # Portable scalar VPX for the link milestone. NEON optimization is a separate step.
+          mkdir -p "$B/vpx"
+          (
+            cd "$B/vpx"
+            CC="$T/aarch64-linux-android29-clang" CXX="$T/aarch64-linux-android29-clang++" AR="$T/llvm-ar" AS="$T/aarch64-linux-android29-clang" LD="$T/aarch64-linux-android29-clang" STRIP="$T/llvm-strip" RANLIB="$T/llvm-ranlib" "$D/libvpx-1.15.2/configure" --target=generic-gnu --enable-pic --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-runtime-cpu-detect
+            make -j2
+          )
+          # Fail rather than substitute placeholders or host libraries.
+          python3 - "$B" <<'PY'
+          import pathlib, shutil, subprocess, sys, os
+          b=pathlib.Path(sys.argv[1])
+          t=pathlib.Path(os.environ['ANDROID_HOME'])/'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+          sdl=sorted((b/'sdl').rglob('libSDL3.so'))
+          assert sdl, 'SDL3 shared library absent'
+          shutil.copyfile(sdl[0],b/'lib/libSDL3.so')
+          for folder,name in [('opus','libopus.a'),('zstd','libzstd.a'),('vpx','libvpx.a')]:
+              matches=sorted((b/folder).rglob(name))
+              assert matches, name+' absent'
+              shutil.copyfile(matches[0],b/'lib'/name)
+          for p in sorted((b/'lib').iterdir()):
+              assert p.stat().st_size>0
+              if p.suffix=='.a':
+                  member=subprocess.check_output([str(t/'llvm-ar'),'t',str(p)],text=True).splitlines()[0]
+                  data=subprocess.check_output([str(t/'llvm-ar'),'p',str(p),member])
+                  assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[18:20],'little')==183,(p,member)
+              else:
+                  data=p.read_bytes()[:64]
+                  assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[18:20],'little')==183,p
+              print('AArch64 dependency:',p.name,p.stat().st_size,flush=True)
+          PY
+          cp "$D/SDL3-3.4.18/LICENSE.txt" "$B/licenses/SDL3.txt"
+          cp "$D/opus-1.5.2/COPYING" "$B/licenses/Opus.txt"
+          cp "$D/zstd-1.5.7/LICENSE" "$B/licenses/Zstandard.txt"
+          cp "$D/libvpx-1.15.2/LICENSE" "$B/licenses/libvpx.txt"
+          cp "$D/libvpx-1.15.2/PATENTS" "$B/licenses/libvpx-PATENTS.txt"
+      - name: Strict final link for Android 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, shutil, json, re
+          out=pathlib.Path('p9-report')
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          t=pathlib.Path(os.environ['ANDROID_HOME'])/'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+          deps=tmp/'p9-deps/lib'
+          combined=tmp/'p9-objects/runtime-combined.o'
+          native=tmp/'p9-native'
+          native.mkdir(exist_ok=True)
+          library=native/'libaoer_runtime.so'
+          assert combined.is_file()
+          # Android's API 29 libvulkan stub lacks later Vulkan core exports. Use API 35 for this link audit.
+          # This deliberately links the real system loader, not a fake shim or an unresolved symbol waiver.
+          cmd=[str(t/'aarch64-linux-android35-clang++'),'-shared','-static-libstdc++','-Wl,--no-undefined','-Wl,--error-limit=0','-Wl,-z,defs','-Wl,-z,max-page-size=16384','-Wl,-soname,libaoer_runtime.so','-Wl,-Map,'+str(out/'runtime-link.map'),'-o',str(library),str(combined),str(deps/'libSDL3.so'),'-Wl,--start-group',str(deps/'libopus.a'),str(deps/'libvpx.a'),str(deps/'libzstd.a'),'-Wl,--end-group','-lvulkan','-landroid','-llog','-ldl','-lm','-latomic']
+          r=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          (out/'final-link.log').write_text('COMMAND: '+repr(cmd)+'\n'+r.stdout+'\nEXIT: '+str(r.returncode)+'\n')
+          print(r.stdout,flush=True)
+          if r.returncode:
+              missing=sorted(set(re.findall(r'undefined symbol: ([^\n]+)',r.stdout)))
+              (out/'link-unresolved.txt').write_text('\n'.join(missing)+'\n')
+              raise SystemExit(r.returncode)
+          assert library.is_file() and library.stat().st_size>0
+          for name,flags in [('final-elf.txt',['-h','-l','-d']),('final-dynamic-symbols.txt',['--dyn-syms','--wide'])]:
+              text=subprocess.check_output([str(t/'llvm-readelf'),*flags,str(library)],text=True)
+              (out/name).write_text(text)
+          data=library.read_bytes()[:64]
+          assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[16:18],'little')==3 and int.from_bytes(data[18:20],'little')==183
+          shutil.copyfile(deps/'libSDL3.so',native/'libSDL3.so')
+          shutil.copytree(tmp/'p9-deps/licenses',native/'licenses',dirs_exist_ok=True)
+          shutil.copyfile('p3/AoEr-main/LICENSE',native/'licenses/AoEr.txt')
+          shutil.copyfile('p3/AoEr-main/CREDITS.md',native/'licenses/AoEr-CREDITS.md')
+          msg='Strict final native link PASS; ELF shared AArch64; Android API 35 link.\nNo APK, no game execution, no Turnip integration in the AoEr runtime yet.\n'
+          (out/'final-summary.txt').write_text(msg)
+          (native/'README.txt').write_text(msg+'Source: AoEr-main.zip and .github/workflows/aoer-android-p9.yml in this repository.\n')
+          print(msg,flush=True)
+          PY
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install Android tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Assemble P10B source and freshly linked runtime
+        shell: bash
+        run: |
+          set -euxo pipefail
+          unzip -q Elliot_Native_Android_P0.zip -d p10
+          mkdir -p p9-native
+          cp -a "$RUNNER_TEMP/p9-native/." p9-native/
+          T="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$T/llvm-nm" -D --defined-only p9-native/libaoer_runtime.so > p9-native/runtime-exports.txt
+          grep -Eq '[[:space:]]plat_android_register_nup_fd$' p9-native/runtime-exports.txt
+          sha256sum p9-native/libaoer_runtime.so p9-native/libSDL3.so
+          mkdir -p p10/app/src/main/jniLibs/arm64-v8a p10/app/src/main/assets/licenses
+          cp p9-native/libaoer_runtime.so p9-native/libSDL3.so p10/app/src/main/jniLibs/arm64-v8a/
+          cp p9-native/licenses/* p10/app/src/main/assets/licenses/
+          cd p10
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('app/build.gradle')
+          s=p.read_text().replace("applicationId 'org.elliotnative.probe'", "applicationId 'org.elliotnative.p10b'").replace('minSdk 29','minSdk 35').replace('versionCode 1','versionCode 11').replace("versionName '0.1-probe'", "versionName '0.10b-saf'")
+          assert "applicationId 'org.elliotnative.p10b'" in s and 'minSdk 35' in s
+          p.write_text(s)
+          p=Path('app/src/main/AndroidManifest.xml')
+          s=p.read_text().replace('Elliot Native Probe','Elliot Native P10B').replace('android:exported="true"','android:exported="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden"')
+          p.write_text(s)
+          PYCODE
+          cat > app/src/main/cpp/CMakeLists.txt <<'CMAKEFILE'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(elliotprobe C)
+          add_library(elliotprobe SHARED probe.c)
+          set_target_properties(elliotprobe PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+          target_compile_options(elliotprobe PRIVATE -O2 -Wall -Wextra)
+          target_link_libraries(elliotprobe PRIVATE dl)
+          CMAKEFILE
+          cat > app/src/main/cpp/probe.c <<'NATIVEC'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <stdarg.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          #include <errno.h>
+
+          /* ABI of pack.h in the P9 source revision. */
+          typedef struct Pack Pack;
+          typedef struct { char *name; uint64_t offset, size, stored; int kind; uint32_t id; uint8_t codec; } PackEntry;
+          _Static_assert(sizeof(PackEntry)==48 && offsetof(PackEntry,codec)==40,"PackEntry ABI");
+          static void *rt, *sdl;
+          static int registered=0;
+          static char report[8192];
+          static size_t used;
+          static void add(const char *fmt, ...) {
+              if (used>=sizeof(report)-1) return;
+              va_list a; va_start(a,fmt); int n=vsnprintf(report+used,sizeof(report)-used,fmt,a); va_end(a);
+              if(n>0) used+=(size_t)n<sizeof(report)-used?(size_t)n:sizeof(report)-used-1;
+          }
+          static void reset(void){used=0;report[0]=0;}
+          static int load_rt(void){
+              if(!sdl) sdl=dlopen("libSDL3.so",RTLD_NOW|RTLD_LOCAL);
+              if(!sdl){add("SDL3 dlopen: FAIL: %s\n",dlerror());return 0;}
+              int (*ver)(void)=(int(*)(void))dlsym(sdl,"SDL_GetVersion");
+              if(!ver){add("SDL_GetVersion: FAIL\n");return 0;}
+              int v=ver(); add("SDL3 dlopen: PASS | %d.%d.%d\n",v/1000000,(v/1000)%1000,v%1000);
+              if(!rt) rt=dlopen("libaoer_runtime.so",RTLD_NOW|RTLD_LOCAL);
+              if(!rt){add("AoEr dlopen RTLD_NOW: FAIL: %s\n",dlerror());return 0;}
+              add("AoEr dlopen RTLD_NOW: PASS\n");
+              const char *version=(const char*)dlsym(rt,"rt_port_version");
+              if(version) add("AoEr runtime: %.32s\n",version);
+              const void *(*builtin)(void)=(const void*(*)(void))dlsym(rt,"rt_game_builtin");
+              if(builtin) add("Codigo do jogo embutido: %s\n",builtin()?"SIM":"NAO (esperado na P10B)");
+              return 1;
+          }
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_MainActivity_nativeReport(JNIEnv *e,jclass c){
+              (void)c;reset();load_rt();add("P10B: nao inicia SDL video, Vulkan ou gameplay.\n");return (*e)->NewStringUTF(e,report);
+          }
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_MainActivity_nativeNup(JNIEnv *e,jclass c,jint fd){
+              (void)c;reset();if(!load_rt())goto done;
+              if(registered){add("Reabra o app para selecionar outro NUP.\n");goto done;}
+              Pack *(*open_pack)(const char*)=(Pack*(*)(const char*))dlsym(rt,"pack_open");
+              size_t (*entries)(Pack*,int,const PackEntry**)=(size_t(*)(Pack*,int,const PackEntry**))dlsym(rt,"pack_entries");
+              int (*read_at)(Pack*,const PackEntry*,uint64_t,void*,uint64_t)=(int(*)(Pack*,const PackEntry*,uint64_t,void*,uint64_t))dlsym(rt,"pack_read_at");
+              uint8_t *(*read_whole)(Pack*,const PackEntry*)=(uint8_t*(*)(Pack*,const PackEntry*))dlsym(rt,"pack_read_whole");
+              if(!open_pack||!entries||!read_at||!read_whole){add("Simbolos do leitor original: FAIL\n");goto done;}
+              add("Simbolos do leitor original: PASS\n");
+              struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)){add("NUP nao e arquivo regular acessivel\n");goto done;}
+              int (*register_fd)(int)=(int(*)(int))dlsym(rt,"plat_android_register_nup_fd");
+              if(!register_fd){add("Adaptador SAF original: FAIL simbolo ausente\n");goto done;}
+              if(!register_fd(fd)){add("SAF fd autorizado: FAIL errno=%d\n",errno);goto done;}
+              registered=1;
+              add("SAF fd autorizado (dup, somente leitura): PASS\n");
+              Pack *p=open_pack("/__elliot_saf__/game.nup");if(!p){add("AoEr pack_open: FAIL (consulte logcat)\n");goto done;}
+              add("AoEr pack_open: PASS\n");
+              const PackEntry *ex=NULL,*rom=NULL;size_t nx=entries(p,0,&ex),nr=entries(p,1,&rom);
+              add("ExeFS: %zu arquivos | RomFS: %zu arquivos\n",nx,nr);
+              const PackEntry *main=NULL;
+              for(size_t i=0;i<nx;i++){
+                  if(i<32)add("ExeFS: %.120s | %llu bytes | codec %u\n",ex[i].name,(unsigned long long)ex[i].size,(unsigned)ex[i].codec);
+                  if(!strcmp(ex[i].name,"main"))main=&ex[i];
+              }
+              if(!main||main->size<0x48){add("ExeFS/main ausente ou curto: FAIL\n");goto done;}
+              uint8_t h[0x48];int ok=0;
+              if(main->kind==0||main->kind==2)ok=read_at(p,main,0,h,sizeof h);
+              else if(main->size<=128ull*1024*1024 && main->stored<=128ull*1024*1024){uint8_t *b=read_whole(p,main);if(b){memcpy(h,b,sizeof h);free(b);ok=1;}}
+              else{add("main comprimido excede limite de leitura P10 (128 MiB).\n");goto done;}
+              if(!ok){add("Leitura real ExeFS/main: FAIL\n");goto done;}
+              add("Leitura real ExeFS/main: PASS\n");
+              if(memcmp(h,"NSO0",4)){add("Magic NSO0: FAIL\n");goto done;}
+              add("Magic NSO0: PASS\n");char id[17];for(int i=0;i<8;i++)snprintf(id+2*i,3,"%02x",h[0x40+i]);
+              add("Build ID (prefixo 8 bytes): %s\nPrefixo esperado para Elliot 1.1.0: %s\n",id,!strcmp(id,"31f9455b517fe836")?"PASS":"FAIL (versao diferente)");
+              add("RomFS esperado pelo AoEr: 14 arquivos; resultado: %s\n",nr==14?"PASS":"DIFERENTE (investigar)");
+              add("Nao verificamos hashes de todos os arquivos nem executamos o jogo.\n");
+          done:return (*e)->NewStringUTF(e,report);
+          }
+          NATIVEC
+          cat > app/src/main/java/org/elliotnative/probe/MainActivity.java <<'JAVAFILE'
+          package org.elliotnative.probe;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Intent;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.os.ParcelFileDescriptor;
+          import android.os.Build;
+          import android.widget.*;
+          import java.io.*;
+          import java.nio.channels.FileChannel;
+
+          public class MainActivity extends Activity {
+              static native String nativeReport();
+              static native String nativeNup(int fd);
+              TextView output; Button pick; String base="";
+              @Override public void onCreate(Bundle b){
+                  super.onCreate(b);
+                  LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(24,64,24,24);
+                  TextView title=new TextView(this);title.setText("Elliot Native • P10B");title.setTextSize(25);l.addView(title);
+                  TextView note=new TextView(this);note.setText("Runtime AoEr real + leitura do executável. Ainda não joga.");l.addView(note);
+                  pick=new Button(this);pick.setText("Selecionar NUP (somente leitura)");l.addView(pick);pick.setEnabled(false);
+                  Button copy=new Button(this);copy.setText("Copiar relatório");l.addView(copy);
+                  ScrollView scroll=new ScrollView(this);output=new TextView(this);output.setTextIsSelectable(true);output.setTextSize(14);scroll.addView(output);l.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(l);
+                  output.setText("Carregando bibliotecas P9...");
+                  new Thread(()->{String r;boolean ready=false;
+                      try{System.loadLibrary("elliotprobe");r=nativeReport();ready=r.contains("AoEr dlopen RTLD_NOW: PASS");}catch(Throwable e){r="Carregamento JNI: FAIL: "+e;}
+                      final String text="Android "+Build.VERSION.RELEASE+" | "+Build.MODEL+"\n\n"+r;final boolean ok=ready;
+                      runOnUiThread(()->{base=text;output.setText(text);pick.setEnabled(ok);});}).start();
+                  pick.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,1);});
+                  copy.setOnClickListener(v->{ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);cm.setPrimaryClip(ClipData.newPlainText("Elliot P10B",output.getText()));});
+              }
+              @Override protected void onActivityResult(int request,int result,Intent data){
+                  super.onActivityResult(request,result,data);
+                  if(request!=1||result!=RESULT_OK||data==null||data.getData()==null)return;
+                  pick.setEnabled(false);output.setText(base+"\nLendo NUP com AoEr...");
+                  new Thread(()->{String text;
+                      try(ParcelFileDescriptor p=getContentResolver().openFileDescriptor(data.getData(),"r")){
+                          if(p==null)throw new IOException("Arquivo indisponível");
+                          // Duplicate for the Java header check so the native reader keeps the original descriptor.
+                          try(FileInputStream f=new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(p.getFileDescriptor()))){
+                              FileChannel ch=f.getChannel();
+                              String meta=NupHeader.inspect((off,b)->{while(b.hasRemaining()){int n=ch.read(b,off);if(n<=0)throw new EOFException();off+=n;}},ch.size());
+                              text=meta+"\n"+(meta.contains("ID do Elliot encontrado: SIM")?nativeNup(p.getFd()):"NUP não corresponde ao Elliot; não analisado.");
+                          }
+                      }catch(Throwable e){text="NUP: FAIL: "+e;}
+                      final String r=text;runOnUiThread(()->output.setText(base+"\n"+r+"\nFeche e reabra o app para repetir o teste."));
+                  }).start();
+              }
+          }
+          JAVAFILE
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+      - name: Build P10B APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd p10
+          gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/p10b-build.log"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P10B.apk"
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PYCODE'
+          import zipfile
+          with zipfile.ZipFile('Elliot-Native-P10B.apk') as z:
+              for lib in ('libaoer_runtime.so','libSDL3.so','libelliotprobe.so'):
+                  n='lib/arm64-v8a/'+lib
+                  assert z.getinfo(n).file_size > 0
+                  print(n,z.getinfo(n).file_size)
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Elliot-Native-P10B-APK
+          path: Elliot-Native-P10B.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P10B-build-log
+          path: p10b-build.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P10B-runtime-link-report
+          path: p9-report/
+          if-no-files-found: warn
