@@ -1,4 +1,4 @@
-name: Elliot Native Android P1
+name: Elliot Native Android P2
 on:
   workflow_dispatch:
 
@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          unzip -q Elliot_Native_Android_P1.zip -d probe
+          unzip -q Elliot_Native_Android_P2.zip -d probe
           cd probe
           A=third_party/libadrenotools
           mkdir -p third_party
@@ -50,24 +50,36 @@ jobs:
           cp "$A/LICENSE" app/src/main/assets/licenses/libadrenotools.txt
           cp "$A/lib/linkernsbypass/LICENSE" app/src/main/assets/licenses/linkernsbypass.txt
 
-      - name: Build Elliot Native P1
+      - name: Compile diagnostic shaders
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd probe
+          GLSLC="$ANDROID_HOME/ndk/28.2.13676358/shader-tools/linux-x86_64/glslc"
+          test -x "$GLSLC"
+          C=app/src/main/cpp
+          "$GLSLC" --target-env=vulkan1.3 -O0 "$C/triangle.vert" -o "$RUNNER_TEMP/triangle.vert.spv"
+          "$GLSLC" --target-env=vulkan1.3 -O0 "$C/triangle.frag" -o "$RUNNER_TEMP/triangle.frag.spv"
+          python3 tools/gen_shader_header.py "$C/triangle_spv.h" "$RUNNER_TEMP/triangle.vert.spv" "$RUNNER_TEMP/triangle.frag.spv"
+
+      - name: Build Elliot Native P2
         shell: bash
         run: |
           set -euxo pipefail
           cd probe
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P1.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P2.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Elliot-Native-P1-APK
-          path: Elliot-Native-P1.apk
+          name: Elliot-Native-P2-APK
+          path: Elliot-Native-P2.apk
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: P1-build-log
+          name: P2-build-log
           path: build.log
           if-no-files-found: ignore
