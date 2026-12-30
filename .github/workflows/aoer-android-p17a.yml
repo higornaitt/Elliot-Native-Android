@@ -1,0 +1,1349 @@
+name: Elliot P17A - Compile real instruction fixtures and extract rtld candidates
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Prepare NDK and headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sdkmanager "ndk;28.2.13676358"
+          echo "5569703db9ea70e7ed71fd4792369a2d2bd8505cd0de5caa868f1be37dc5c0af  AoEr-main.zip" | sha256sum -c -
+          unzip -q AoEr-main.zip -d p3
+          python3 - <<'PYMARK'
+          from pathlib import Path
+          p=Path('p3/AoEr-main/runtime/cpu/cpu.h')
+          s=p.read_text(); old='#define RT_MARKS_BASE 0x500000000000ull'
+          assert s.count(old)==1
+          p.write_text(s.replace(old, '#ifdef __ANDROID__\nextern __attribute__((visibility("default"))) uintptr_t aoer_android_marks_base;\n#define RT_MARKS_BASE aoer_android_marks_base\n#else\n'+old+'\n#endif'))
+          p=Path('p3/AoEr-main/runtime/core/memory/memory_marks.c')
+          s=p.read_text(); old='static uint8_t *const marks = (uint8_t *)(uintptr_t)RT_MARKS_BASE;'
+          assert s.count(old)==1
+          s=s.replace(old, '#ifdef __ANDROID__\n#include <sys/mman.h>\n#include <errno.h>\n__attribute__((visibility("default"))) uintptr_t aoer_android_marks_base;\nstatic int marks_errno;\n#define marks ((uint8_t *)aoer_android_marks_base)\n#else\n'+old+'\n#endif')
+          old='    if (!plat_mem_reserve(RT_MARKS_BASE, MARKS_SIZE, 0) || !plat_mem_commit(RT_MARKS_BASE, MARKS_SIZE)) return 0;'
+          assert s.count(old)==1
+          s=s.replace(old, '#ifdef __ANDROID__\n    if (aoer_android_marks_base) return 1;\n    void *m = mmap(NULL, MARKS_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n    marks_errno = m == MAP_FAILED ? errno : 0;\n    if (m == MAP_FAILED) return 0;\n    aoer_android_marks_base = (uintptr_t)m;\n#else\n'+old+'\n#endif')
+          s += '\n#ifdef __ANDROID__\n__attribute__((visibility("default"))) int aoer_p13v2_marks_init(void) { return mem_marks_init(); }\n__attribute__((visibility("default"))) int aoer_p13v2_marks_errno(void) { return marks_errno; }\n#endif\n'
+          p.write_text(s)
+          p=Path('p3/AoEr-main/runtime/core/memory/memory.c')
+          s=p.read_text()
+          anchor='void mem_init(void) {'
+          assert s.count(anchor)==1
+          s=s.replace(anchor, '#ifdef __ANDROID__\nstatic const RtGame *p15_probe_game;\n#endif\n'+anchor)
+          old='    const RtGame *g = rt_game();\n    mods_lo ='
+          assert s.count(old)==1
+          s=s.replace(old, '#ifdef __ANDROID__\n    const RtGame *g = p15_probe_game ? p15_probe_game : rt_game();\n#else\n    const RtGame *g = rt_game();\n#endif\n    mods_lo =')
+          s += r"""
+          #ifdef __ANDROID__
+          static int p15_sample(uint64_t a) {
+              if (!plat_mem_commit(a, PAGE)) return 0;
+              volatile uint64_t *v=(volatile uint64_t *)(uintptr_t)a;
+              *v=0x15151515abcdef01ull;
+              int ok=*v==0x15151515abcdef01ull;
+              return plat_mem_decommit(a,PAGE) && ok;
+          }
+          __attribute__((visibility("default"))) int aoer_p15_memory_test(char *out,size_t cap) {
+              static const RtGameModule module={.name="main",.base=0x7000000000ull,.size=0x10000};
+              static const RtGame fixture={.abi=RT_GAME_ABI,.id=RT_GAME_ID,.modules=&module,.nmodules=1};
+              if (!L.pool) {
+                  p15_probe_game=&fixture;
+                  /* Android cannot safely re-exec the app process as a desktop executable. */
+                  setenv("AOER_REEXEC","20",1);
+                  mem_init();
+                  p15_probe_game=NULL;
+                  unsetenv("AOER_REEXEC");
+              }
+              const RtGuestLayout *l=mem_layout();
+              int layout=l->pool && mods_lo==module.base && mods_hi==module.base+module.size && l->kernel.base==RT_KERNEL_BASE && l->hostfn.base==RT_HOSTFN_BASE && l->alias.size==ALIAS_SIZE && l->heap.size==HEAP_CAP && l->stack.size==STACK_SIZE;
+              int m=0,k=0,h=0,st=0,he=0,a=0,mark=0;
+              if(layout){
+                  m=p15_sample(mods_lo); k=p15_sample(l->kernel.base); h=p15_sample(l->hostfn.base);
+                  st=p15_sample(l->stack.base); he=p15_sample(l->heap.base); a=p15_sample(l->alias.base);
+                  if(plat_mem_commit(l->heap.base,PAGE)){
+                      uint8_t *marks=(uint8_t *)(uintptr_t)RT_MARKS_BASE;
+                      uint64_t idx=l->heap.base>>12; marks[idx]=0;
+                      ST64(l->heap.base,0x123456789abcdef0ull);
+                      mark=LD64(l->heap.base)==0x123456789abcdef0ull && marks[idx]==1;
+                      marks[idx]=0; if(!plat_mem_decommit(l->heap.base,PAGE))mark=0;
+                  }
+              }
+              snprintf(out,cap,"P15 original mem_init (synthetic module): %s\nP15 module/kernel/hostfn: %d/%d/%d\nP15 stack/heap/alias: %d/%d/%d\nP15 page marks after mem_init: %s\nP15 heap=%#llx alias=%#llx pool=%llu MiB\n",layout?"PASS":"FAIL",m,k,h,st,he,a,mark?"PASS":"FAIL",(unsigned long long)l->heap.base,(unsigned long long)l->alias.base,(unsigned long long)(l->pool>>20));
+              return !(layout&&m&&k&&h&&st&&he&&a&&mark);
+          }
+          #endif
+          """
+          p.write_text(s)
+          PYMARK
+          mkdir -p p3/deps
+          # SDL3 is built by CMake; its standalone Android Gradle wrapper is not used.
+          curl -fL --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar -xz --exclude="SDL3-3.4.18/android-project/gradle/wrapper/gradle-wrapper.jar" -C p3/deps
+          test ! -e p3/deps/SDL3-3.4.18/android-project/gradle/wrapper/gradle-wrapper.jar
+          curl -fL --retry 3 https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.368.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h -o p3/deps/vk_mem_alloc.h
+      - name: Adapt Linux platform to Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - p3/AoEr-main/runtime <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace(file, pairs):
+              p = root / "platform" / file
+              s = p.read_text()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      raise RuntimeError(f"{file}: expected exactly one match: {old[:80]!r}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("Patched", file)
+
+          replace("linux.c", [
+              ("    pthread_t t;\n    PlatThreadFn fn;",
+               "    pthread_t t;\n#if defined(__ANDROID__)\n    int completed;\n#endif\n    PlatThreadFn fn;"),
+              ("static void *thread_main(void *p) {",
+               """#if defined(__ANDROID__)
+          static void android_thread_done(void *p) {
+              PlatThread *t = p;
+              __atomic_store_n(&t->completed, 1, __ATOMIC_RELEASE);
+              (void)syscall(SYS_futex, &t->completed, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+          }
+          #endif
+
+          static void *thread_main(void *p) {"""),
+              ("    t->fn(t->arg);\n    background_end();\n    return NULL;",
+               """#if defined(__ANDROID__)
+              pthread_cleanup_push(android_thread_done, t);
+          #endif
+              t->fn(t->arg);
+              background_end();
+          #if defined(__ANDROID__)
+              pthread_cleanup_pop(1);
+          #endif
+              return NULL;"""),
+              ("int plat_thread_join_ns(PlatThread *t, uint64_t ns) {\n    struct timespec at;",
+               """int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+          #if defined(__ANDROID__)
+              const uint64_t start = plat_now_ns();
+              while (!__atomic_load_n(&t->completed, __ATOMIC_ACQUIRE)) {
+                  const uint64_t elapsed = plat_now_ns() - start;
+                  if (elapsed >= ns) return 0;
+                  const uint64_t rem = ns - elapsed;
+                  struct timespec wait = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
+                  if (syscall(SYS_futex, &t->completed, FUTEX_WAIT_PRIVATE, 0, &wait, NULL, 0) == -1 &&
+                      errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+                      /* Avoid spinning if a device disallows this futex operation. */
+                      uint64_t short_wait = rem < 1000000ull ? rem : 1000000ull;
+                      struct timespec pause = {0, (long)short_wait};
+                      nanosleep(&pause, NULL);
+                  }
+              }
+              /* Callback has ended; join also waits for any remaining TLS destructors. */
+              if (pthread_join(t->t, NULL)) return 0;
+              free(t);
+              return 1;
+          #else
+              struct timespec at;"""),
+              ("    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n}",
+               "    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;\n    free(t);\n    return 1;\n#endif\n}"),
+              ("    if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;",
+               """#if defined(__ANDROID__)
+              pid_t tid = pthread_gettid_np(th);
+              if (tid <= 0 || sched_getaffinity(tid, sizeof old, &old)) return 0;
+          #else
+              if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
+          #endif"""),
+              ("    if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;",
+               """#if defined(__ANDROID__)
+              if (sched_setaffinity(tid, sizeof set, &set)) return 0;
+          #else
+              if (pthread_setaffinity_np(th, sizeof set, &set)) return 0;
+          #endif""")
+          ])
+          replace("linux_mem.c", [
+              ("        void *frames[32];\n        backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library",
+               """#if !defined(__ANDROID__) || __ANDROID_API__ >= 33
+                  void *frames[32];
+                  backtrace_symbols_fd(frames, backtrace(frames, 32), 2);   // the host call into the library
+          #else
+                  // API 29 has no public backtrace API; retain the fatal signal line and default signal action.
+          #endif""")
+          ])
+          replace("linux_sys.c", [
+              ("void plat_heap_trim(void) { malloc_trim(0); }",
+               """void plat_heap_trim(void) {
+          #if defined(__ANDROID__)
+              (void)mallopt(M_PURGE, 0);
+          #else
+              malloc_trim(0);
+          #endif
+          }""")
+          ])
+          PY
+      - name: Prepare portable graphics headers
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p p3/deps/portable
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd.h -o p3/deps/portable/zstd.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/facebook/zstd/v1.5.7/lib/zstd_errors.h -o p3/deps/portable/zstd_errors.h
+          curl -fL --retry 3 https://raw.githubusercontent.com/Cyan4973/xxHash/v0.8.3/xxhash.h -o p3/deps/portable/xxhash.h
+
+      - name: Adapt renderer for Android API 29
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p9-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              original = p.read_text()
+              s = original
+              for old, new, count in pairs:
+                  if s.count(old) != count:
+                      raise RuntimeError(f"{rel}: expected {count} matches for {old!r}")
+                  s = s.replace(old, new)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(original.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+
+          patch("gfx/nvn/api/nvn_qorder.c", [
+              ("static void signal(const p_signal_event *e)", "static void qorder_signal_event(const p_signal_event *e)", 1),
+              ("signal(nvn_op_payload(h));", "qorder_signal_event(nvn_op_payload(h));", 2),
+          ])
+          patch("gfx/vk/device/vk_guard.c", [
+              ("    void *frames[24];\n", "", 1),
+              ("    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);",
+               "#if !defined(__ANDROID__) || __ANDROID_API__ >= 33\n"
+               "    void *frames[24];\n"
+               "    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);\n"
+               "#else\n"
+               "    /* No public execinfo backtrace API at Android API 29. Keep the guard fatal checks. */\n"
+               "    static const char msg[] = \"[host] GPU guard: native stack unavailable on this API level\\n\";\n"
+               "    (void)!write(2, msg, sizeof msg - 1);\n"
+               "#endif", 1),
+          ])
+          (out / "renderer-patch.diff").write_text("".join(diffs))
+          PY
+      - name: Prepare full runtime headers and generated sources
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 https://github.com/xiph/opus/archive/refs/tags/v1.5.2.tar.gz | tar -xz -C p3/deps
+          curl -fL --retry 3 https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz | tar -xz -C p3/deps
+          ln -s ../opus-1.5.2/include p3/deps/portable/opus
+          test -f p3/deps/portable/opus/opus.h
+          test -f p3/deps/libvpx-1.15.2/vpx/vpx_decoder.h
+          mkdir -p p9-report p3/generated
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          p = Path("p3/AoEr-main/runtime/core/kernel/kernel_preempt.c")
+          old = p.read_text()
+          s = old
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          once('    g_ap_int = g_ap && strcmp(e, "2") != 0;',
+               '    g_ap_int = g_ap && strcmp(e, "2") != 0;\n#if defined(__ANDROID__)\n    /* Android reserves x18. Keep cooperative scheduling; do not redirect interrupted PCs. */\n    g_ap_int = 0;\n#endif')
+          once('#elif defined(__aarch64__)\n// The AArch64 version.',
+               '#elif defined(__ANDROID__) && defined(__aarch64__)\n/* Unreachable by design; fail closed if a future caller violates that invariant. */\nvoid kern_ap_stub(void) { abort(); }\n#elif defined(__aarch64__)\n// The AArch64 version.')
+          once('int ap_try(RtThread *w) {\n    RtThread *o = w->target;',
+               'int ap_try(RtThread *w) {\n#if defined(__ANDROID__)\n    (void)w;\n    return AP_NONE;\n#endif\n    RtThread *o = w->target;')
+          p.write_text(s)
+          Path("p9-report/android-preempt.diff").write_text("".join(difflib.unified_diff(old.splitlines(True),s.splitlines(True),fromfile="a/runtime/core/kernel/kernel_preempt.c",tofile="b/runtime/core/kernel/kernel_preempt.c")))
+          PY
+          cd p3/AoEr-main
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/build")
+          import build
+          build.set_arch("aarch64")
+          out=Path("../generated")
+          (out/"achievement_events.inc").write_text(build.achievement_events())
+          (out/"defaults.c").write_text(build.defaults_glue(Path("unused"),Path("unused"),True))
+          build.catalog.generate(out/"i18n")
+          (out/"game-id.txt").write_text(build.game_id())
+          PY
+          python3 tools/build/icon.py ../generated/app_icon.c
+      - name: Fix Android runtime headers and embed original fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, hashlib, json
+          root = Path("p3/AoEr-main/runtime")
+          out = Path("p9-report")
+          out.mkdir(exist_ok=True)
+          diffs = []
+          def patch(rel, pairs):
+              p = root / rel
+              old = p.read_text()
+              s = old
+              for a, b in pairs:
+                  if s.count(a) != 1:
+                      raise RuntimeError(f"{rel}: expected exactly one match: {a!r}")
+                  s = s.replace(a, b, 1)
+              p.write_text(s)
+              diffs.extend(difflib.unified_diff(old.splitlines(True), s.splitlines(True), fromfile="a/runtime/"+rel, tofile="b/runtime/"+rel))
+              print("Patched", rel, flush=True)
+          patch("input/dsu.c", [("#include <netdb.h>", "#include <netdb.h>\n#include <netinet/in.h>")])
+          patch("sdk/ov/ov_aoer.c", [("#include <string.h>", "#include <string.h>\n#include <stdlib.h>")])
+          # NDK r28 rejects #embed. Generate ordinary initializer includes from the exact original TTF bytes.
+          fonts = [("Roboto-Medium.ttf", 100000), ("NotoSansArabic-Medium.ttf", 10000), ("NotoSansDevanagari-Syllables-Medium.ttf", 10000)]
+          manifest = []
+          replacements = []
+          for name, minimum in fonts:
+              p = root / "ui/fonts" / name
+              data = p.read_bytes()
+              if len(data) <= minimum or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+                  raise RuntimeError(f"Invalid or truncated original font: {name}")
+              inc = p.with_name(name + ".inc")
+              inc.write_text("".join(",".join(f"0x{b:02x}" for b in data[i:i+24])+",\n" for i in range(0,len(data),24)))
+              restored = bytes(int(token,16) for token in inc.read_text().replace("\n", "").split(",") if token)
+              if restored != data:
+                  raise RuntimeError(f"Font initializer differs from original: {name}")
+              replacements.append((f'#embed "../fonts/{name}"', f'#include "../fonts/{name}.inc"'))
+              manifest.append({"font":name,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()})
+              print(f"Embedded {name}: {len(data)} bytes, exact match", flush=True)
+          patch("ui/menu/menu_look.cpp", replacements)
+          (out/"android-runtime-patch.diff").write_text("".join(diffs))
+          (out/"font-manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          PY
+      - name: Adapt original NUP reader to authorized SAF descriptor
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('p3/AoEr-main/runtime/platform/linux_fs.c')
+          s = p.read_text()
+          patches = [('// ---- files\n', '// ---- files\n\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n/* The only virtual path supported is the single user-selected read-only NUP.\n * The registration owns a duplicate until process exit (the Pack is cached).\n * No pathname lookup of the provider\'s private file is necessary. */\nstatic const char elliot_saf_path[] = "/__elliot_saf__/game.nup";\nstatic int elliot_saf_fd = -1;\nstatic int elliot_saf_match(const char *path) {\n    return path && !strcmp(path, elliot_saf_path);\n}\n__attribute__((visibility("default")))\nint plat_android_register_nup_fd(int fd) {\n    if (elliot_saf_fd >= 0) { errno = EBUSY; return 0; }\n    int flags = fcntl(fd, F_GETFL);\n    if (flags < 0) return 0;\n    if ((flags & O_ACCMODE) != O_RDONLY) { errno = EACCES; return 0; }\n    struct stat st;\n    if (fstat(fd, &st)) return 0;\n    if (!S_ISREG(st.st_mode)) { errno = EINVAL; return 0; }\n    unsigned char magic[4];\n    ssize_t got;\n    do { got = pread(fd, magic, sizeof magic, 0); } while (got < 0 && errno == EINTR);\n    if (got < 0) return 0;\n    if (got != sizeof magic || memcmp(magic, "NUP\\x01", 4)) { errno = EINVAL; return 0; }\n    int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n    if (dupfd < 0) return 0;\n    elliot_saf_fd = dupfd;\n    return 1;\n}\nstatic int elliot_saf_stat(struct stat *st) {\n    if (elliot_saf_fd < 0) { errno = EBADF; return -1; }\n    return fstat(elliot_saf_fd, st);\n}\nstatic int elliot_saf_dup(void) {\n    if (elliot_saf_fd < 0) { errno = EBADF; return -1; }\n    return fcntl(elliot_saf_fd, F_DUPFD_CLOEXEC, 0);\n}\n#endif\n'), ('int plat_file_exists(const char *path) {\n    struct stat st;', 'int plat_file_exists(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return !elliot_saf_stat(&st) && S_ISREG(st.st_mode);\n#endif'), ('int64_t plat_file_size(const char *path) {\n    struct stat st;', 'int64_t plat_file_size(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return elliot_saf_stat(&st) ? -1 : (int64_t)st.st_size;\n#endif'), ('uint64_t plat_path_write_time(const char *path) {\n    struct stat st;', 'uint64_t plat_path_write_time(const char *path) {\n    struct stat st;\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) return elliot_saf_stat(&st) ? 0 : (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec;\n#endif'), ('PlatFile *plat_file_open(const char *path) {\n    int fd = open(path, O_RDONLY | O_CLOEXEC);', 'PlatFile *plat_file_open(const char *path) {\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    int fd = elliot_saf_match(path) ? elliot_saf_dup() : open(path, O_RDONLY | O_CLOEXEC);\n#else\n    int fd = open(path, O_RDONLY | O_CLOEXEC);\n#endif'), ('PlatFile *plat_file_open_unbuffered(const char *path) {\n    int fd', 'PlatFile *plat_file_open_unbuffered(const char *path) {\n#if defined(__ANDROID__) || defined(ELLIOT_SAF_TEST)\n    if (elliot_saf_match(path)) { errno = EOPNOTSUPP; return NULL; }\n#endif\n    int fd')]
+          for old, new in patches:
+              if s.count(old) != 1:
+                  raise RuntimeError('Expected one source match: '+old[:100])
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print('SAF read-only descriptor adapter applied')
+          PY
+      - name: Adapt real AoEr device to Android surface
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          r=Path('p3/AoEr-main/runtime')
+          def edit(p,a,b):
+              p=r/p
+              s=p.read_text(); assert s.count(a)==1,(p,a)
+              p.write_text(s.replace(a,b,1))
+          p='gfx/nvn/host/gfx_window_sdl.c'
+          edit(p,'int gfx_window_vk_extensions(const char **out, int max) {','''extern int aoer_p11_extensions(const char **out,int max);
+          extern int aoer_p11_presentable(VkInstance inst,VkPhysicalDevice pd,uint32_t family);
+          int gfx_window_vk_extensions(const char **out, int max) {
+              return aoer_p11_extensions(out,max);
+          #if 0''')
+          edit(p,'    return k;\n}\n\nint gfx_window_vk_presentable','    return k;\n#endif\n}\n\nint gfx_window_vk_presentable')
+          edit(p,'return video_up() && SDL_Vulkan_GetPresentationSupport(inst, pd, family);','return aoer_p11_presentable(inst,pd,family);')
+          p='gfx/vk/device/vk_device.c'
+          edit(p,'    vk_caps.driver_id = drv.driverID;','    if (drv.driverID != VK_DRIVER_ID_MESA_TURNIP) { rt_log("P11: refusing non-Turnip device %d",drv.driverID); return 0; }\n    vk_caps.driver_id = drv.driverID;')
+          with (r/p).open('a') as f: f.write(r'''
+
+          /* Android P11: actual AoEr device and VMA/timeline selftest, no game or SDL video. */
+          int aoer_p11_selftest(char *out, size_t size) {
+              int rc=vk_selftest();
+              VkCtx *c=vk_ctx();
+              if (rc || !c) {
+                  snprintf(out,size,"AoEr vk_selftest: FAIL rc=%d\n",rc?rc:1);
+                  vk_shutdown(); return rc?rc:1;
+              }
+              VkPhysicalDeviceDriverProperties drv={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+              VkPhysicalDeviceProperties2 p={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&drv};
+              vkGetPhysicalDeviceProperties2(c->phys,&p);
+              int ok=drv.driverID==VK_DRIVER_ID_MESA_TURNIP;
+              snprintf(out,size,"AoEr vk_selftest: %s\nDriver real AoEr: %s | %s | ID=%d\nGPU: %s\nVMA buffer + timeline signal/wait: PASS\nQueue graphics: %u\n",ok?"PASS":"FAIL",drv.driverName,drv.driverInfo,(int)drv.driverID,p.properties.deviceName,c->gfx_family);
+              extern int aoer_p14b_display(VkPhysicalDevice,uint32_t,char*,size_t);
+              size_t used=strlen(out);
+              int display_rc=ok?aoer_p14b_display(c->phys,c->gfx_family,out+used,size-used):6;
+              vk_shutdown(); return display_rc;
+          }
+          ''')
+          p=r/'core/boot/main.c'
+          with p.open('a') as f: f.write(r'''
+
+          /* Copy the original runtime's bounded early diagnostics after the selftest. */
+          size_t aoer_p11_log_copy(char *out,size_t cap) {
+              if (!cap) return 0;
+              size_t n=__atomic_load_n(&g_log_early_n,__ATOMIC_ACQUIRE);
+              if(n>sizeof g_log_early)n=sizeof g_log_early;
+              if(n>=cap)n=cap-1;
+              memcpy(out,g_log_early,n);out[n]=0;return n;
+          }
+          ''')
+          print('P11 runtime device selftest and Android presentation queries patched')
+          PY
+      - name: Compile all AoEr runtime sources for ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, collections, concurrent.futures, json, hashlib
+          base=pathlib.Path("p3/AoEr-main")
+          root=base/"runtime"
+          deps=pathlib.Path("p3/deps")
+          gen=pathlib.Path("p3/generated")
+          out=pathlib.Path("p9-report")
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p9-objects"
+          obj.mkdir(parents=True,exist_ok=True)
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc=tool/"aarch64-linux-android29-clang"
+          cxx=tool/"aarch64-linux-android29-clang++"
+          ffx=base/"third_party/FidelityFX"
+          includes=sorted({root,*(p.parent for p in root.rglob("*.h"))})
+          includes += [deps,deps/"portable",deps/"SDL3-3.4.18/include",deps/"Vulkan-Headers-1.4.368/include",deps/"libvpx-1.15.2",gen,gen/"i18n"]
+          includes += [ffx/d for d in ("sdk/include","sdk/src/shared","sdk/src/backends/shared","spirv")]
+          gid=(gen/"game-id.txt").read_text().strip()
+          common=["-D_GNU_SOURCE", "-DRT_GAME_ID="+json.dumps(gid), "-fPIC","-O0","-fdeclspec","-fno-strict-aliasing","-march=armv8.2-a+fp16+rcpc+dotprod+crc"]
+          common += ["-I"+str(p) for p in includes]
+          sources=sorted(p for p in root.rglob("*") if p.suffix in (".c",".cpp") and not p.stem.endswith("_win") and not p.stem.startswith("win32"))
+          assert len(sources)==309,len(sources)
+          sources += [gen/"defaults.c",gen/"app_icon.c",*sorted((gen/"i18n").glob("ui_text_*.c"))]
+          assert len(sources)==336,len(sources)
+          def compile_one(src):
+              rel=src.relative_to(root) if src.is_relative_to(root) else pathlib.Path("generated")/src.relative_to(gen)
+              dest=obj/rel.with_suffix(rel.suffix+".o")
+              log=out/rel.with_suffix(rel.suffix+".log")
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              log.parent.mkdir(parents=True,exist_ok=True)
+              cpp=src.suffix==".cpp"
+              cmd=[str(cxx if cpp else cc),"-std=c++17" if cpp else "-std=gnu11",*common,"-c",str(src),"-o",str(dest)]
+              try:
+                  r=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+                  code,output=r.returncode,r.stdout
+              except subprocess.TimeoutExpired as e:
+                  code,output=124,str(e)
+              log.write_text("COMMAND: "+repr(cmd)+"\n"+output)
+              return {"file":str(rel),"status":"PASS" if code==0 else "FAIL","exit":code}
+          results=[]
+          counts=collections.defaultdict(collections.Counter)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              for r in pool.map(compile_one,sources):
+                  results.append(r)
+                  counts[r["file"].split("/")[0]][r["status"]]+=1
+                  print(r["status"],r["file"],flush=True)
+          passed=sum(r["status"]=="PASS" for r in results)
+          lines=[f"PASS {passed}/{len(results)}","","By group:"]
+          lines += [f"{g}: {c['PASS']} PASS, {c['FAIL']} FAIL" for g,c in sorted(counts.items())]
+          lines += ["","Individual results:"]+[r["status"]+" "+r["file"] for r in results]
+          (out/"summary.txt").write_text("\n".join(lines)+"\n")
+          (out/"results.json").write_text(json.dumps(results,indent=2))
+          (out/"source-sha256.txt").write_text(hashlib.file_digest(open("AoEr-main.zip","rb"),"sha256").hexdigest()+"\n")
+          (out/"game-id.txt").write_text(gid+"\n")
+          print("\n".join(lines[:3+len(counts)]),flush=True)
+          for r in results:
+              if r["status"]=="FAIL":
+                  p=out/(r["file"]+".log")
+                  print("=== "+r["file"]+" ===\n"+p.read_text()[-5000:],flush=True)
+          if passed!=len(results):
+              raise SystemExit(1)
+          PY
+      - name: Partial link complete runtime and inventory dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, json, subprocess
+          out=pathlib.Path("p9-report")
+          tool=pathlib.Path(os.environ["ANDROID_HOME"])/"ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          obj=pathlib.Path(os.environ["RUNNER_TEMP"])/"p9-objects"
+          results=json.loads((out/"results.json").read_text())
+          assert len(results)==336 and all(r["status"]=="PASS" for r in results)
+          objects=[obj/(r["file"]+".o") for r in results]
+          assert all(p.is_file() for p in objects)
+          combined=obj/"runtime-combined.o"
+          cmd=[str(tool/"ld.lld"),"-r","-o",str(combined),*map(str,objects)]
+          r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+          (out/"partial-link.log").write_text("COMMAND: "+repr(cmd)+"\n"+r.stdout+"\nEXIT: "+str(r.returncode)+"\n")
+          if r.returncode:
+              print(r.stdout,flush=True)
+              raise SystemExit(r.returncode)
+          def report(name,args):
+              r=subprocess.run([*map(str,args),str(combined)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+              (out/name).write_text(r.stdout)
+              if r.returncode:
+                  raise SystemExit(r.returncode)
+              return r.stdout
+          report("combined-elf.txt",[tool/"llvm-readelf","-h"])
+          symbols=report("undefined-symbols.txt",[tool/"llvm-nm","--undefined-only","--demangle"])
+          report("defined-symbols.txt",[tool/"llvm-nm","--defined-only","--extern-only","--demangle"])
+          (out/"integration-summary.txt").write_text(f"336/336 compiled; full runtime partial relocatable link PASS.\n{len(symbols.splitlines())} external symbol entries remain; final dependency link and Android lifecycle not tested.\nNo APK or game execution.\n")
+          print("Partial runtime link PASS; external symbol entries:",len(symbols.splitlines()))
+          PY
+
+      - name: Build real Android dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p p9-report
+          exec > >(tee "$GITHUB_WORKSPACE/p9-report/dependencies.log") 2>&1
+          sdkmanager "cmake;3.22.1"
+          N="$ANDROID_HOME/ndk/28.2.13676358"
+          T="$N/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          C="$ANDROID_HOME/cmake/3.22.1/bin"
+          D="$GITHUB_WORKSPACE/p3/deps"
+          B="$RUNNER_TEMP/p9-deps"
+          mkdir -p "$B" "$B/lib" "$B/licenses"
+          curl -fL --retry 3 https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz | tar -xz -C "$D"
+          common=(-G Ninja "-DCMAKE_MAKE_PROGRAM=$C/ninja" "-DCMAKE_TOOLCHAIN_FILE=$N/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+          "$C/cmake" -S "$D/SDL3-3.4.18" -B "$B/sdl" "${common[@]}" -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          "$C/cmake" --build "$B/sdl" --parallel 2
+          "$C/cmake" -S "$D/opus-1.5.2" -B "$B/opus" "${common[@]}" -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
+          "$C/cmake" --build "$B/opus" --parallel 2
+          "$C/cmake" -S "$D/zstd-1.5.7/build/cmake" -B "$B/zstd" "${common[@]}" -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_BUILD_CONTRIB=OFF
+          "$C/cmake" --build "$B/zstd" --parallel 2
+          # Portable scalar VPX for the link milestone. NEON optimization is a separate step.
+          mkdir -p "$B/vpx"
+          (
+            cd "$B/vpx"
+            CC="$T/aarch64-linux-android29-clang" CXX="$T/aarch64-linux-android29-clang++" AR="$T/llvm-ar" AS="$T/aarch64-linux-android29-clang" LD="$T/aarch64-linux-android29-clang" STRIP="$T/llvm-strip" RANLIB="$T/llvm-ranlib" "$D/libvpx-1.15.2/configure" --target=generic-gnu --enable-pic --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-runtime-cpu-detect
+            make -j2
+          )
+          # Fail rather than substitute placeholders or host libraries.
+          python3 - "$B" <<'PY'
+          import pathlib, shutil, subprocess, sys, os
+          b=pathlib.Path(sys.argv[1])
+          t=pathlib.Path(os.environ['ANDROID_HOME'])/'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+          sdl=sorted((b/'sdl').rglob('libSDL3.so'))
+          assert sdl, 'SDL3 shared library absent'
+          shutil.copyfile(sdl[0],b/'lib/libSDL3.so')
+          for folder,name in [('opus','libopus.a'),('zstd','libzstd.a'),('vpx','libvpx.a')]:
+              matches=sorted((b/folder).rglob(name))
+              assert matches, name+' absent'
+              shutil.copyfile(matches[0],b/'lib'/name)
+          for p in sorted((b/'lib').iterdir()):
+              assert p.stat().st_size>0
+              if p.suffix=='.a':
+                  member=subprocess.check_output([str(t/'llvm-ar'),'t',str(p)],text=True).splitlines()[0]
+                  data=subprocess.check_output([str(t/'llvm-ar'),'p',str(p),member])
+                  assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[18:20],'little')==183,(p,member)
+              else:
+                  data=p.read_bytes()[:64]
+                  assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[18:20],'little')==183,p
+              print('AArch64 dependency:',p.name,p.stat().st_size,flush=True)
+          PY
+          cp "$D/SDL3-3.4.18/LICENSE.txt" "$B/licenses/SDL3.txt"
+          cp "$D/opus-1.5.2/COPYING" "$B/licenses/Opus.txt"
+          cp "$D/zstd-1.5.7/LICENSE" "$B/licenses/Zstandard.txt"
+          cp "$D/libvpx-1.15.2/LICENSE" "$B/licenses/libvpx.txt"
+          cp "$D/libvpx-1.15.2/PATENTS" "$B/licenses/libvpx-PATENTS.txt"
+      - name: Generate and compile typed Turnip dispatch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, re, xml.etree.ElementTree as ET
+          out=pathlib.Path('p9-report'); tmp=pathlib.Path(os.environ['RUNNER_TEMP']); t=pathlib.Path(os.environ['ANDROID_HOME'])/'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+          combined=tmp/'p9-objects/runtime-combined.o'
+          headers=pathlib.Path('p3/deps/Vulkan-Headers-1.4.368')
+          syms=subprocess.check_output([str(t/'llvm-nm'),'--undefined-only',str(combined)],text=True)
+          names=sorted(set(re.findall(r'\bU (vk[A-Z][A-Za-z0-9_]*)$',syms,re.M)))
+          assert len(names)>=163 and 'vkCreateInstance' in names and 'vkCreateDevice' in names
+          cmds={}
+          for c in ET.parse(headers/'registry/vk.xml').getroot().findall('./commands/command'):
+              name=c.get('name') or c.findtext('proto/name')
+              if name and (not c.get('api') or 'vulkan' in c.get('api').split(',')):cmds[name]=c
+          src=r'''#define _POSIX_C_SOURCE 200809L
+          #define VK_USE_PLATFORM_ANDROID_KHR 1
+          #include <vulkan/vulkan.h>
+          #include <android/native_window.h>
+          #include <android/log.h>
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <time.h>
+          static PFN_vkGetInstanceProcAddr gipa;
+          static VkInstance instance;
+          static VkDevice device;
+          static PFN_vkGetDeviceProcAddr gdpa;
+          static ANativeWindow *window;
+          int aoer_p11_attach(PFN_vkGetInstanceProcAddr fn,ANativeWindow *w) {
+              if(gipa||!fn||!w)return 0;
+              gipa=fn;window=w;return 1;
+          }
+          void aoer_p11_detach(void){window=NULL;}
+          static PFN_vkVoidFunction require(PFN_vkVoidFunction f,const char *name){
+              if(!f){__android_log_print(ANDROID_LOG_ERROR,"ElliotP11","Missing custom Vulkan function: %s",name);abort();}return f;
+          }
+          int aoer_p11_extensions(const char **out,int max){
+              if(!window||max<2)return 0;
+              out[0]=VK_KHR_SURFACE_EXTENSION_NAME;out[1]=VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;return 2;
+          }
+          int aoer_p11_presentable(VkInstance i,VkPhysicalDevice pd,uint32_t family){
+              if(!window||!gipa)return 0;
+              PFN_vkCreateAndroidSurfaceKHR create=(PFN_vkCreateAndroidSurfaceKHR)gipa(i,"vkCreateAndroidSurfaceKHR");
+              PFN_vkGetPhysicalDeviceSurfaceSupportKHR support=(PFN_vkGetPhysicalDeviceSurfaceSupportKHR)gipa(i,"vkGetPhysicalDeviceSurfaceSupportKHR");
+              PFN_vkDestroySurfaceKHR destroy=(PFN_vkDestroySurfaceKHR)gipa(i,"vkDestroySurfaceKHR");
+              if(!create||!support||!destroy)return 0;
+              VkSurfaceKHR s=VK_NULL_HANDLE;VkBool32 yes=VK_FALSE;
+              VkAndroidSurfaceCreateInfoKHR ci={.sType=VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,.window=window};
+              if(create(i,&ci,NULL,&s)!=VK_SUCCESS)return 0;
+              VkResult r=support(pd,family,s,&yes);destroy(i,s,NULL);return r==VK_SUCCESS&&yes;
+          }
+
+          /* P14B: use the same Turnip instance/device as the AoEr selftest. */
+          int aoer_p14b_display(VkPhysicalDevice pd,uint32_t family,char *out,size_t cap){
+              VkResult r=VK_SUCCESS; const char *stage="entry";
+              VkSurfaceKHR surf=VK_NULL_HANDLE; VkSwapchainKHR swap=VK_NULL_HANDLE;
+              VkCommandPool pool=VK_NULL_HANDLE; VkSemaphore acquired=VK_NULL_HANDLE,ready=VK_NULL_HANDLE;
+              VkQueue q=VK_NULL_HANDLE; VkCommandBuffer cmd=VK_NULL_HANDLE;
+              VkImage *images=NULL; VkSurfaceFormatKHR *formats=NULL; unsigned frames=0;
+          #define I(n) ((PFN_##n)gipa(instance,#n))
+          #define D(n) ((PFN_##n)gdpa(device,#n))
+          #define TRY(n,call) do {stage=#n; if(!(n)){r=VK_ERROR_EXTENSION_NOT_PRESENT;goto cleanup;} r=(call);if(r!=VK_SUCCESS)goto cleanup;}while(0)
+              VkAndroidSurfaceCreateInfoKHR si={.sType=VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,.window=window};
+              TRY(I(vkCreateAndroidSurfaceKHR),I(vkCreateAndroidSurfaceKHR)(instance,&si,NULL,&surf));
+              VkBool32 supported=0;
+              TRY(I(vkGetPhysicalDeviceSurfaceSupportKHR),I(vkGetPhysicalDeviceSurfaceSupportKHR)(pd,family,surf,&supported));
+              if(!supported){stage="present support";r=VK_ERROR_FEATURE_NOT_PRESENT;goto cleanup;}
+              VkSurfaceCapabilitiesKHR caps;
+              TRY(I(vkGetPhysicalDeviceSurfaceCapabilitiesKHR),I(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(pd,surf,&caps));
+              if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT)){stage="transfer dst usage";r=VK_ERROR_FORMAT_NOT_SUPPORTED;goto cleanup;}
+              uint32_t nf=0;
+              TRY(I(vkGetPhysicalDeviceSurfaceFormatsKHR),I(vkGetPhysicalDeviceSurfaceFormatsKHR)(pd,surf,&nf,NULL));
+              if(!nf||!(formats=calloc(nf,sizeof *formats))){r=VK_ERROR_OUT_OF_HOST_MEMORY;goto cleanup;}
+              TRY(I(vkGetPhysicalDeviceSurfaceFormatsKHR),I(vkGetPhysicalDeviceSurfaceFormatsKHR)(pd,surf,&nf,formats));
+              VkSurfaceFormatKHR fmt=formats[0];
+              for(uint32_t j=0;j<nf;j++)if(formats[j].format==VK_FORMAT_R8G8B8A8_UNORM||formats[j].format==VK_FORMAT_B8G8R8A8_UNORM){fmt=formats[j];break;}
+              if(fmt.format==VK_FORMAT_UNDEFINED)fmt.format=VK_FORMAT_R8G8B8A8_UNORM;
+              VkExtent2D ext=caps.currentExtent;
+              if(ext.width==UINT32_MAX){ext.width=ANativeWindow_getWidth(window);ext.height=ANativeWindow_getHeight(window);if(ext.width<caps.minImageExtent.width)ext.width=caps.minImageExtent.width;if(ext.width>caps.maxImageExtent.width)ext.width=caps.maxImageExtent.width;if(ext.height<caps.minImageExtent.height)ext.height=caps.minImageExtent.height;if(ext.height>caps.maxImageExtent.height)ext.height=caps.maxImageExtent.height;}
+              if(!ext.width||!ext.height){stage="extent";r=VK_ERROR_INITIALIZATION_FAILED;goto cleanup;}
+              uint32_t count=caps.minImageCount+1;if(caps.maxImageCount&&count>caps.maxImageCount)count=caps.maxImageCount;
+              VkCompositeAlphaFlagBitsKHR alpha=(VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha+1u));
+              VkSwapchainCreateInfoKHR sc={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,.surface=surf,.minImageCount=count,.imageFormat=fmt.format,.imageColorSpace=fmt.colorSpace,.imageExtent=ext,.imageArrayLayers=1,.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT,.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE,.preTransform=caps.currentTransform,.compositeAlpha=alpha,.presentMode=VK_PRESENT_MODE_FIFO_KHR,.clipped=VK_TRUE};
+              TRY(D(vkCreateSwapchainKHR),D(vkCreateSwapchainKHR)(device,&sc,NULL,&swap));
+              TRY(D(vkGetSwapchainImagesKHR),D(vkGetSwapchainImagesKHR)(device,swap,&count,NULL));
+              if(!count||!(images=calloc(count,sizeof *images))){r=VK_ERROR_OUT_OF_HOST_MEMORY;goto cleanup;}
+              TRY(D(vkGetSwapchainImagesKHR),D(vkGetSwapchainImagesKHR)(device,swap,&count,images));
+              D(vkGetDeviceQueue)(device,family,0,&q);
+              VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=family,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+              TRY(D(vkCreateCommandPool),D(vkCreateCommandPool)(device,&pi,NULL,&pool));
+              VkCommandBufferAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+              TRY(D(vkAllocateCommandBuffers),D(vkAllocateCommandBuffers)(device,&ai,&cmd));
+              VkSemaphoreCreateInfo sem={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+              TRY(D(vkCreateSemaphore),D(vkCreateSemaphore)(device,&sem,NULL,&acquired));
+              TRY(D(vkCreateSemaphore),D(vkCreateSemaphore)(device,&sem,NULL,&ready));
+              for(unsigned f=0;f<3;f++){
+                  uint32_t idx=0;stage="acquire";r=D(vkAcquireNextImageKHR)(device,swap,2000000000ull,acquired,VK_NULL_HANDLE,&idx);if(r!=VK_SUCCESS&&r!=VK_SUBOPTIMAL_KHR)goto cleanup;
+                  TRY(D(vkResetCommandBuffer),D(vkResetCommandBuffer)(cmd,0));
+                  VkCommandBufferBeginInfo bi={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+                  TRY(D(vkBeginCommandBuffer),D(vkBeginCommandBuffer)(cmd,&bi));
+                  VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=images[idx],.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+                  D(vkCmdPipelineBarrier)(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&b);
+                  VkClearColorValue color={{f==0?1.f:0.f,f==1?1.f:0.f,f==2?1.f:0.f,1.f}};
+                  D(vkCmdClearColorImage)(cmd,images[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&b.subresourceRange);
+                  b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b.dstAccessMask=0;b.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                  D(vkCmdPipelineBarrier)(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,0,NULL,1,&b);
+                  TRY(D(vkEndCommandBuffer),D(vkEndCommandBuffer)(cmd));
+                  VkPipelineStageFlags wait=VK_PIPELINE_STAGE_TRANSFER_BIT;
+                  VkSubmitInfo sub={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=1,.pWaitSemaphores=&acquired,.pWaitDstStageMask=&wait,.commandBufferCount=1,.pCommandBuffers=&cmd,.signalSemaphoreCount=1,.pSignalSemaphores=&ready};
+                  TRY(D(vkQueueSubmit),D(vkQueueSubmit)(q,1,&sub,VK_NULL_HANDLE));
+                  VkPresentInfoKHR pr={.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,.waitSemaphoreCount=1,.pWaitSemaphores=&ready,.swapchainCount=1,.pSwapchains=&swap,.pImageIndices=&idx};
+                  stage="present";r=D(vkQueuePresentKHR)(q,&pr);if(r!=VK_SUCCESS&&r!=VK_SUBOPTIMAL_KHR)goto cleanup;
+                  TRY(D(vkQueueWaitIdle),D(vkQueueWaitIdle)(q));frames++;
+                  struct timespec delay={0,600000000};nanosleep(&delay,NULL);
+              }
+              stage="complete";
+          cleanup:
+              if(q)D(vkQueueWaitIdle)(q);
+              if(ready)D(vkDestroySemaphore)(device,ready,NULL);
+              if(acquired)D(vkDestroySemaphore)(device,acquired,NULL);
+              if(pool)D(vkDestroyCommandPool)(device,pool,NULL);
+              if(swap)D(vkDestroySwapchainKHR)(device,swap,NULL);
+              if(surf)I(vkDestroySurfaceKHR)(instance,surf,NULL);
+              free(images);free(formats);
+              snprintf(out,cap,"P14B display: %s stage=%s VkResult=%d frames=%u\n",frames==3&&r==VK_SUCCESS?"PASS":"FAIL",stage,(int)r,frames);
+              return frames==3&&r==VK_SUCCESS?0:7;
+          #undef TRY
+          #undef I
+          #undef D
+          }
+          '''
+          global_names={'vkCreateInstance','vkEnumerateInstanceExtensionProperties','vkEnumerateInstanceLayerProperties','vkEnumerateInstanceVersion'}
+          for name in names:
+              c=cmds[name]
+              while c.get('alias'):c=cmds[c.get('alias')]
+              ret=c.findtext('proto/type'); ps=[p for p in c.findall('param') if not p.get('api') or 'vulkan' in p.get('api').split(',')]; decl=', '.join(''.join(p.itertext()).strip() for p in ps) or 'void'; args=', '.join(p.findtext('name') for p in ps)
+              first=ps[0].findtext('type') if ps else ''
+              if name=='vkGetInstanceProcAddr': body=f'return gipa({args});'
+              elif name=='vkGetDeviceProcAddr':body=f'return gdpa?gdpa({args}):NULL;'
+              else:
+                  if name in global_names: lookup=f'gipa(VK_NULL_HANDLE,"{name}")'
+                  elif first in ('VkDevice','VkQueue','VkCommandBuffer'):lookup=f'gdpa(device,"{name}")'
+                  elif first=='VkInstance':lookup=f'gipa({ps[0].findtext("name")},"{name}")'
+                  else: lookup=f'gipa(instance,"{name}")'
+                  body=f'PFN_{name} fn=(PFN_{name})require({lookup},"{name}"); '
+                  if name=='vkCreateInstance':body+=f'VkResult r=fn({args}); if(r==VK_SUCCESS)instance=*{ps[-1].findtext("name")};return r;'
+                  elif name=='vkCreateDevice':body+=f'VkResult r=fn({args}); if(r==VK_SUCCESS){{device=*{ps[-1].findtext("name")};gdpa=(PFN_vkGetDeviceProcAddr)require(gipa(instance,"vkGetDeviceProcAddr"),"vkGetDeviceProcAddr");}}return r;'
+                  else:body+=('return ' if ret!='void' else '')+f'fn({args});'
+              src+=f'\nVKAPI_ATTR {ret} VKAPI_CALL __wrap_{name}({decl}) {{ {body} }}\n'
+          p=out/'turnip-dispatch.c';p.write_text(src)
+          (out/'turnip-wrap-symbols.txt').write_text('\n'.join(names)+'\n')
+          obj=tmp/'p9-objects/turnip-dispatch.o'
+          subprocess.run([str(t/'aarch64-linux-android35-clang'),'-std=c11','-fPIC','-O2','-I'+str(headers/'include'),'-c',str(p),'-o',str(obj)],check=True)
+          print('Generated and compiled',len(names),'typed Vulkan wrappers; no system fallback')
+          PY
+      - name: Strict final link for Android 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, shutil, json, re
+          out=pathlib.Path('p9-report')
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          t=pathlib.Path(os.environ['ANDROID_HOME'])/'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+          deps=tmp/'p9-deps/lib'
+          combined=tmp/'p9-objects/runtime-combined.o'
+          native=tmp/'p9-native'
+          native.mkdir(exist_ok=True)
+          library=native/'libaoer_runtime.so'
+          assert combined.is_file()
+          # Android's API 29 libvulkan stub lacks later Vulkan core exports. Use API 35 for this link audit.
+          # All runtime Vulkan references are wrapped; no direct system loader dependency.
+          cmd=[str(t/'aarch64-linux-android35-clang++'),'-shared','-static-libstdc++','-Wl,--no-undefined','-Wl,--error-limit=0','-Wl,-z,defs','-Wl,-z,max-page-size=16384','-Wl,-soname,libaoer_runtime.so','-Wl,-Map,'+str(out/'runtime-link.map'),'-o',str(library),str(combined),str(tmp/'p9-objects/turnip-dispatch.o'),*['-Wl,--wrap='+s for s in (out/'turnip-wrap-symbols.txt').read_text().splitlines()],str(deps/'libSDL3.so'),'-Wl,--start-group',str(deps/'libopus.a'),str(deps/'libvpx.a'),str(deps/'libzstd.a'),'-Wl,--end-group','-landroid','-llog','-ldl','-lm','-latomic']
+          r=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+          (out/'final-link.log').write_text('COMMAND: '+repr(cmd)+'\n'+r.stdout+'\nEXIT: '+str(r.returncode)+'\n')
+          print(r.stdout,flush=True)
+          if r.returncode:
+              missing=sorted(set(re.findall(r'undefined symbol: ([^\n]+)',r.stdout)))
+              (out/'link-unresolved.txt').write_text('\n'.join(missing)+'\n')
+              raise SystemExit(r.returncode)
+          assert library.is_file() and library.stat().st_size>0
+          for name,flags in [('final-elf.txt',['-h','-l','-d']),('final-dynamic-symbols.txt',['--dyn-syms','--wide'])]:
+              text=subprocess.check_output([str(t/'llvm-readelf'),*flags,str(library)],text=True)
+              (out/name).write_text(text)
+          dyn=(out/'final-dynamic-symbols.txt').read_text()
+          assert not re.search(r'\bUND\s+vk[A-Z]\w*',dyn), 'Unexpected Vulkan system imports'
+          assert 'Shared library: [libvulkan.so]' not in (out/'final-elf.txt').read_text()
+          data=library.read_bytes()[:64]
+          assert data[:4]==b'\x7fELF' and data[4]==2 and int.from_bytes(data[16:18],'little')==3 and int.from_bytes(data[18:20],'little')==183
+          shutil.copyfile(deps/'libSDL3.so',native/'libSDL3.so')
+          shutil.copytree(tmp/'p9-deps/licenses',native/'licenses',dirs_exist_ok=True)
+          shutil.copyfile('p3/AoEr-main/LICENSE',native/'licenses/AoEr.txt')
+          shutil.copyfile('p3/AoEr-main/CREDITS.md',native/'licenses/AoEr-CREDITS.md')
+          msg='Strict final native link PASS; ELF shared AArch64; Android API 35 link.\nTurnip wrapper link only; runtime selftest and game execution not tested.\n'
+          (out/'final-summary.txt').write_text(msg)
+          (native/'README.txt').write_text(msg+'Source: AoEr-main.zip and .github/workflows/aoer-android-p9.yml in this repository.\n')
+          print(msg,flush=True)
+          PY
+      - name: Install Android tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Prepare driver loader
+        shell: bash
+        run: |
+          set -euxo pipefail
+          unzip -q Elliot_Native_Android_P2.zip -d probe
+          cd probe
+          A=third_party/libadrenotools
+          mkdir -p third_party
+          git clone https://github.com/bylaws/libadrenotools.git "$A"
+          git -C "$A" checkout --detach 8fae8ce254dfc1344527e05301e43f37dea2df80
+          git -C "$A" submodule update --init --recursive
+          test "$(git -C "$A/lib/linkernsbypass" rev-parse HEAD)" = aa3975893d83ef1bc84c321ec60c65fbf1287887
+          N="$ANDROID_HOME/ndk/28.2.13676358"
+          C="$ANDROID_HOME/cmake/3.22.1/bin"
+          "$C/cmake" -S "$A" -B "$A/build-android" -G Ninja -DCMAKE_MAKE_PROGRAM="$C/ninja" -DCMAKE_TOOLCHAIN_FILE="$N/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release
+          "$C/cmake" --build "$A/build-android" --parallel 2 --target adrenotools hook_impl main_hook file_redirect_hook gsl_alloc_hook
+          D=app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$D" app/src/main/assets/licenses
+          for lib in hook_impl main_hook file_redirect_hook gsl_alloc_hook; do
+            cp "$A/build-android/src/hook/lib$lib.so" "$D/"
+          done
+          cp LICENSE app/src/main/assets/licenses/AoEr-GPL.txt
+          cp CREDITS-AoEr.md app/src/main/assets/licenses/CREDITS-AoEr.md
+          cp "$A/LICENSE" app/src/main/assets/licenses/libadrenotools.txt
+          cp "$A/lib/linkernsbypass/LICENSE" app/src/main/assets/licenses/linkernsbypass.txt
+
+      - name: Generate and compile synthetic ARM64 code with original AoEr
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/p13v2-venv"
+          "$RUNNER_TEMP/p13v2-venv/bin/pip" install 'numpy==2.3.5' 'lz4==4.4.5'
+          D="$RUNNER_TEMP/p13v2-fixture"
+          mkdir -p "$D" p13v2-report
+          cat > "$D/make.py" <<'PYFIX'
+          from pathlib import Path
+          import struct,sys
+          root=Path(sys.argv[1]); (root/'exefs').mkdir(parents=True,exist_ok=True)
+          # NSO with synthetic guest code, no game data: add x0,x0,#7; ret; sub x0,x0,#3; ret
+          text=struct.pack('<6I',0xd503201f,0x1000,0x91001c00,0xd65f03c0,0xd1000c00,0xd65f03c0)
+          ro=bytearray(0x80); ro[:4]=b'MOD0'; struct.pack_into('<6i',ro,4,0x1000,0x1010,0x1010,0x40,0x58,0)
+          # eh table: two absolute function offsets; dummy FDEs
+          struct.pack_into('<4B6I',ro,0x40,1,3,3,3,0,2,8,0,16,0)
+          data=bytes(16); hdr=bytearray(0x100); hdr[:4]=b'NSO0'; pos=len(hdr)
+          for i,(addr,seg) in enumerate([(0,text),(0x1000,ro),(0x2000,data)]):
+              struct.pack_into('<III',hdr,0x10+i*0x10,pos,addr,len(seg)); struct.pack_into('<I',hdr,0x60+i*4,len(seg)); pos+=len(seg)
+          (root/'exefs/main').write_bytes(hdr+text+ro+data); (root/'patches.txt').write_text('# synthetic only\n')
+          PYFIX
+          "$RUNNER_TEMP/p13v2-venv/bin/python" "$D/make.py" "$D"
+          "$RUNNER_TEMP/p13v2-venv/bin/python" p3/AoEr-main/recomp/gen.py --exefs "$D/exefs" --out "$D/generated" --patches "$D/patches.txt" --jobs 1 2>&1 | tee p13v2-report/generator.log
+          python3 - "$D" <<'PYCHECK'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1])/'generated/main/manifest.json'
+          m=json.loads(p.read_text()); assert m['function_count']==2 and m['stats']['unsupported']==0 and m['stats']['traps']==0,m
+          PYCHECK
+          cp "$D/generated/main/manifest.json" p13v2-report/synthetic-manifest.json
+          cat > "$D/p17a_emit.py" <<'PY17EMIT'
+          from pathlib import Path
+          import sys, struct, collections, json
+          from types import SimpleNamespace
+          import numpy as np
+          sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+          from gen import Emitter, chunk_text
+          from module import Module
+          from lifter import Lifter
+          D=Path(sys.argv[2])
+          samples = {'main': '0:00000001 3279dc:a9bc7bfd 64f3b8:b82b014c 976d94:0b190143 c9e774:3707fcf0 fc6150:ad0e0be1 12edb2c:11007d0a 161550c:fd470100 193cee8:9132c169 1c648c4:3c87c360 1f8c2a4:b840cc48 22b3c80:f9400108 25db65c:977a549e 290303c:aa0003f3 2c2aa18:aa1f03f7 2f523f4:6e71dcc6 3279dd4:97ffa6bb 35a17b0:1e600800 38c918c:b940c668 3bf0b6c:d100c3ff 3f18548:aa1403f5 423ff24:aa0103f3 4567904:bd018e60 488f2e0:b4000108 4bb6cbc:b4000088 4ede69c:d503201f 5206078:9a890142 552da54:13057d29 5855434:91226000 5b7ce10:bd4097e1 5ea47ec:7940150e 61cc1cc:d61f0220', 'rtld': '0:14000003 13c:a9012569 278:f100951f 3b8:f90046a8 4f4:f900050a 634:d503201f 770:17ffffe8 8b0:f9400788 9ec:9400028d b2c:eb4812df c68:aa1603e0 da4:910c1af7 ee4:f9401668 1020:d503237f 1160:14000011 129c:8b08016b 13dc:00000000 1518:f9403288 1658:b4ffff40 1794:10fffc60 18d4:1400001a 1a10:adbf0fe2 1b4c:17ffffe6 1c8c:00000000 1dc8:940000bf 1f08:f0000003 2044:eb0102df 2184:4b0003e8 22c0:3940012a 2400:a9423c2e 253c:a93f1ca6 267c:d61f0220', 'sdk': '0:00000001 3fb00:39000840 7f600:39400508 bf100:f9400008 fec00:d50323ff 13e700:f9400108 17e200:91014108 1bdd00:f9400d16 1fd800:aa1403e1 23d300:eb0c013f 27ce00:2a0003f6 2bc904:5280005a 2fc404:1a99c399 33bf04:941191af 37ba04:9000532b 3bb504:2a0b03fc 3fb004:f900032a 43ab04:aa1403e0 47a604:f9429e9c 4ba104:a94457f6 4f9c04:d65f03c0 539708:f9400508 579208:7100017f 5b8d08:f900027f 5f8808:321e014a 638308:aa0003f5 677e08:a902aeaa 6b7908:aa1603e1 6f7408:4a080128 736f08:340000e0 776a08:91010109 7b650c:d61f0220', 'subsdk0': '0:00000001 5b2c:b9402be8 b658:d503237f 11184:900006a1 16cb0:f94023e0 1c7dc:aa1403e0 2230c:f942f276 27e38:36000060 2d964:7100113f 33490:aa1603e1 38fbc:f9400508 3eaec:b9410ee8 44618:b9403009 4a144:12003dad 4fc70:910002bf 5579c:1a81b252 5b2cc:f000060a 60df8:a940326b 66924:394133e8 6c450:4b0a010a 71f7c:1aca29aa 77aac:b4ffd940 7d5d8:f90163ff 83104:14000005 88c30:aa1803e0 8e75c:52800042 9428c:340001ad 99db8:540003e1 9f8e4:a94a4ff4 a5410:b90181e1 aaf3c:2a1f03e2 b0a6c:d61f0220'}
+          # Each fixture preserves its source offset relative to a distinct diagnostic module base.
+          # The RET appended to each isolated word is synthetic. Never execute unknown memory or branch samples.
+          class Slice(Module):
+              def __init__(self,base,off,words):
+                  self.name='sample'; self.base=base; self.lo=base+off
+                  self.words=np.array(words,dtype='<u4'); self.hi=self.lo+4*len(words)
+                  self.image=self.words.tobytes(); self.lifter=Lifter(base,'c'); self._cache=collections.OrderedDict()
+                  self.nso=SimpleNamespace(syms=[],relocs=[])
+              def in_image(self,a,n=1): return self.lo<=a and a+n<=self.hi
+              def read(self,a,n,signed=False):
+                  if not self.in_image(a,n): raise ValueError('outside diagnostic slice')
+                  o=a-self.lo; return int.from_bytes(self.image[o:o+n],'little',signed=signed)
+          parts=[]; rows=[]; names={}
+          for mi,(mod,raw) in enumerate(samples.items()):
+              base=0x8000000+mi*0x10000000
+              for pair in raw.split():
+                  off,w=(int(x,16) for x in pair.split(':'))
+                  if w in (0,1): continue
+                  m=Slice(base,off,[w,0xd65f03c0,0xd503201f,0xd503201f]); pc=m.lo
+                  e=Emitter(m,{pc}); c=chunk_text(mod,len(parts),e,[(pc,pc+8)])
+                  if e.stats['unsupported'] or e.stats['traps']: raise RuntimeError((mod,hex(off),e.stats))
+                  parts.append(c); names[mod,off]=f'f_{pc:x}'
+                  rows.append({'module':mod,'offset':hex(off),'word':hex(w),'function':names[mod,off],'stats':dict(e.stats)})
+          assert len(rows)==123
+          (D/'p17a_samples.c').write_text('\n'.join(parts))
+          (D/'p17a_samples.json').write_text(json.dumps(rows,indent=2))
+          # Independent register-only reference cases, each with the original word and synthetic RET.
+          # Check full X register values, including zero extension of W writes.
+          cases=[('main',0x12edb2c,8,11,10,42),('main',0x193cee8,11,7,9,7+0xcb0),('main',0x423ff24,1,0x123456789abcdef0,19,0x123456789abcdef0),('sdk',0x2bc904,26,0xffffffffffffffff,26,2),('sdk',0x776a08,8,10,9,74),('rtld',0x2184,0,9,8,0xfffffff7)]
+          # Derive expected immediate fields only for audit; reference values above are fixed independently.
+          for mod,off,*_ in cases: assert (mod,off) in names
+          s=['#include "cpu.h"','#include <stdio.h>']
+          for mod,off,*_ in cases: s.append(f'extern void {names[mod,off]}(Cpu *c);')
+          s.append('int p17a_register_tests(char *out,size_t cap){ int passed=0; size_t used=0;')
+          for i,(mod,off,reg,val,dst,expected) in enumerate(cases):
+              fn=names[mod,off]
+              s.append(f'{{ Cpu c={{0}}; c.x[{reg}]=UINT64_C({val}); {fn}(&c); int ok=c.x[{dst}]==UINT64_C({expected}); passed+=ok; int n=snprintf(out+used,cap-used,"P17A {mod}+{off:x}: %s actual=%llx expected=%llx\\n",ok?"PASS":"FAIL",(unsigned long long)c.x[{dst}],(unsigned long long)UINT64_C({expected})); if(n>0 && (size_t)n<cap-used)used+=(size_t)n; }}')
+          s.append(f'snprintf(out+used,cap-used,"P17A real instruction execution: %s (%d/{len(cases)})\\n",passed=={len(cases)}?"PASS":"FAIL",passed); return passed=={len(cases)}?0:1; }}')
+          (D/'p17a_tests.c').write_text('\n'.join(s)+'\n')
+          print('P17A emitted 123 sample fixtures; six register-only execution cases; not full guest functions.')
+          PY17EMIT
+          "$RUNNER_TEMP/p13v2-venv/bin/python" "$D/p17a_emit.py" p3/AoEr-main/recomp "$D" | tee p13v2-report/p17a-emitter.log
+          cp "$D/p17a_samples.json" p13v2-report/
+          cat > "$D/wrapper.c" <<'CFIX'
+          #include "cpu.h"
+          #include <stdio.h>
+          #include <inttypes.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <errno.h>
+          #include <string.h>
+          extern int aoer_p13v2_marks_init(void);
+          extern int aoer_p13v2_marks_errno(void);
+          volatile int g_fnprof=0;
+          uint8_t rt_patch_on[1]={0};
+          extern const uint64_t main_fn_addrs[],main_fn_count;
+          extern const GuestFn main_fn_ptrs[];
+          extern int p17a_register_tests(char *,size_t);
+          static int map_probe(uintptr_t addr, char *out, size_t cap){
+              long p=sysconf(_SC_PAGESIZE);
+              if(p<=0){snprintf(out,cap,"page-size unavailable");return 0;}
+              // A nonfixed hint never replaces another mapping. Require the exact address.
+              void *m=mmap((void*)addr,(size_t)p,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+              if(m==MAP_FAILED){snprintf(out,cap,"UNAVAILABLE (%s)",strerror(errno));return 0;}
+              int ok=(uintptr_t)m==addr;
+              if(ok){volatile uint8_t *v=(volatile uint8_t*)m;*v=0xa5;ok=(*v==0xa5);}
+              snprintf(out,cap,"%s (returned %p)",ok?"PASS":"ADDRESS NOT AVAILABLE",m);
+              munmap(m,(size_t)p);return ok;
+          }
+          static int layout_probe(char *out,size_t cap){
+              const uint64_t gib=1ull<<30, limit=0x7000000000ull;
+              void *low=MAP_FAILED,*alias=MAP_FAILED;
+              uint64_t l=0,a=0; int le=0,ae=0;
+              for(uint64_t at=4*gib;at+14*gib<=limit;at+=gib){
+                  void *p=mmap((void*)(uintptr_t)at,14*gib,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+                  if(p==MAP_FAILED){le=errno;continue;}
+                  if((uintptr_t)p==at){low=p;l=at;break;}munmap(p,14*gib);
+              }
+              if(low!=MAP_FAILED){
+                  for(uint64_t at=(l+14*gib+4*gib-1)&~(4*gib-1);at+64*gib<=limit;at+=4*gib){
+                      void *p=mmap((void*)(uintptr_t)at,64*gib,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+                      if(p==MAP_FAILED){ae=errno;continue;}
+                      if((uintptr_t)p==at){alias=p;a=at;break;}munmap(p,64*gib);
+                  }
+              }
+              int commit=0; long pg=sysconf(_SC_PAGESIZE);
+              if(low!=MAP_FAILED && alias!=MAP_FAILED && pg>0){
+                  void *heap=(char*)low+0x30000000ull;
+                  if(!mprotect(heap,pg,PROT_READ|PROT_WRITE)&&!mprotect(alias,pg,PROT_READ|PROT_WRITE)){
+                      volatile uint64_t *h=heap,*v=alias;*h=0x1234;*v=0x5678;commit=(*h==0x1234&&*v==0x5678);
+                  }
+              }
+              snprintf(out,cap,"P14A low 14 GiB: %s base=%p errno=%d\nP14A alias 64 GiB: %s base=%p errno=%d\nP14A sample commit: %s\n",low!=MAP_FAILED?"PASS":"FAIL",(void*)(uintptr_t)l,l?0:le,alias!=MAP_FAILED?"PASS":"FAIL",(void*)(uintptr_t)a,a?0:ae,commit?"PASS":"FAIL");
+              if(alias!=MAP_FAILED)munmap(alias,64*gib);if(low!=MAP_FAILED)munmap(low,14*gib);
+              return commit?0:1;
+          }
+          __attribute__((visibility("default"))) int aoer_p13v2_cpu_test(char *out,size_t cap){
+              int tbl=main_fn_count==2 && main_fn_addrs[0]==0x7000000008ull && main_fn_addrs[1]==0x7000000010ull && main_fn_ptrs[0] && main_fn_ptrs[1];
+              Cpu c={0};c.x[0]=35;
+              uint64_t a=0,b=0,wrap=0;
+              if(tbl){main_fn_ptrs[0](&c);a=c.x[0];main_fn_ptrs[1](&c);b=c.x[0];c.x[0]=UINT64_MAX;main_fn_ptrs[0](&c);wrap=c.x[0];}
+              int ok=tbl && a==42 && b==39 && wrap==6;
+              char guest[128];
+              int guest_ok=map_probe(0x7000000000ull,guest,sizeof guest);
+              int marks_ok=aoer_p13v2_marks_init();
+              int rw=0,cross=0;
+              long pg=sysconf(_SC_PAGESIZE);
+              if(marks_ok && pg>=4096){
+                  uintptr_t base=0x7000000000ull;
+                  size_t len=(size_t)pg*2;
+                  void *m=mmap((void*)base,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+                  if(m!=MAP_FAILED){
+                      if((uintptr_t)m==base){
+                          uint8_t *marks=(uint8_t*)(uintptr_t)RT_MARKS_BASE;
+                          size_t idx=base>>12;
+                          marks[idx]=marks[idx+1]=0;
+                          ST64(base,0x123456789abcdef0ull);
+                          rw=LD64(base)==0x123456789abcdef0ull && marks[idx]==1;
+                          marks[idx]=marks[idx+1]=0;
+                          ST64(base+4092,0x1122334455667788ull);
+                          cross=LD64(base+4092)==0x1122334455667788ull && marks[idx]==1 && marks[idx+1]==1;
+                          marks[idx]=marks[idx+1]=0;
+                      }
+                      munmap(m,len);
+                  }
+              }
+              snprintf(out,cap,"P13 V2 original AoEr generator: 2 synthetic functions, 0 unsupported (build verified)\nP13 V2 function table: %s\nP13 V2 compiled arithmetic: %s\nGuest address: %s\nPage marks dynamic (128 MiB): %s\nMarks base: %p | mmap errno: %d\nGuest ST64/LD64 + mark: %s\nCross-4KiB store + two marks: %s\nHost page size: %ld\nFixed module/kernel/hostfn windows and original mem_init not tested.\n",tbl?"PASS":"FAIL",ok?"PASS":"FAIL",guest,marks_ok?"PASS":"FAIL",(void*)(uintptr_t)RT_MARKS_BASE,aoer_p13v2_marks_errno(),rw?"PASS":"FAIL",cross?"PASS":"FAIL",pg);
+              size_t used=strlen(out); int layout=layout_probe(out+used,cap-used);
+              used=strlen(out); int real=p17a_register_tests(out+used,cap-used);
+              return ok&&guest_ok&&marks_ok&&rw&&cross&&!layout&&!real?0:1;
+          }
+          CFIX
+          T="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          L="$RUNNER_TEMP/p9-native"
+          "$T/aarch64-linux-android35-clang" -std=gnu11 -O2 -fPIC -fvisibility=hidden -fno-strict-aliasing -march=armv8.2-a+fp16+rcpc+dotprod+crc -ffixed-x18 -I p3/AoEr-main/runtime/cpu -shared -Wl,-z,defs -Wl,-z,max-page-size=16384 -Wl,-soname,libaoer_p13v2_fixture.so "$D/generated/main/main_0000.c" "$D/generated/main/main_table.c" "$D/wrapper.c" "$D/p17a_samples.c" "$D/p17a_tests.c" -Wl,--no-gc-sections -L "$L" -laoer_runtime -lm -latomic -o "$L/libaoer_p13v2_fixture.so" 2>&1 | tee p13v2-report/compile.log
+          "$T/llvm-readelf" -h -d --dyn-syms --wide "$L/libaoer_p13v2_fixture.so" > p13v2-report/elf.txt
+          grep -q 'AArch64' p13v2-report/elf.txt
+          grep -q 'aoer_p13v2_cpu_test' p13v2-report/elf.txt
+          grep -q 'Shared library: \[libaoer_runtime.so\]' p13v2-report/elf.txt
+          "$T/llvm-nm" --defined-only --format=posix "$L/libaoer_p13v2_fixture.so" > p13v2-report/p17a-nm.txt
+          python3 - <<'PY17VERIFY' | tee p13v2-report/p17a-real-compile.txt
+          import json,pathlib
+          p=pathlib.Path('p13v2-report')
+          expected={x['function'] for x in json.loads((p/'p17a_samples.json').read_text())}
+          symbols={l.split()[0] for l in (p/'p17a-nm.txt').read_text().splitlines() if l.split()}
+          missing=expected-symbols
+          print(f'P17A generated sample functions present in ARM64 ELF: {len(expected & symbols)}/{len(expected)}')
+          print('Missing:', sorted(missing))
+          assert len(expected)==123 and not missing
+          assert 'p17a_register_tests' in symbols
+          print('P17A Android ARM64 compile/link: PASS; execution requires device report.')
+          PY17VERIFY
+      - name: P17A original lifter sample census (offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/p13v2-venv/bin/pip" install 'capstone==5.0.6'
+          "$RUNNER_TEMP/p13v2-venv/bin/python" - <<'PYLIFT' | tee p13v2-report/p16d-lifter.txt
+          import sys, collections
+          sys.path.insert(0, 'p3/AoEr-main/recomp')
+          from lifter import Lifter, Unsupported
+          from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+          samples = {
+              'main': '0:00000001 3279dc:a9bc7bfd 64f3b8:b82b014c 976d94:0b190143 c9e774:3707fcf0 fc6150:ad0e0be1 12edb2c:11007d0a 161550c:fd470100 193cee8:9132c169 1c648c4:3c87c360 1f8c2a4:b840cc48 22b3c80:f9400108 25db65c:977a549e 290303c:aa0003f3 2c2aa18:aa1f03f7 2f523f4:6e71dcc6 3279dd4:97ffa6bb 35a17b0:1e600800 38c918c:b940c668 3bf0b6c:d100c3ff 3f18548:aa1403f5 423ff24:aa0103f3 4567904:bd018e60 488f2e0:b4000108 4bb6cbc:b4000088 4ede69c:d503201f 5206078:9a890142 552da54:13057d29 5855434:91226000 5b7ce10:bd4097e1 5ea47ec:7940150e 61cc1cc:d61f0220',
+              'rtld': '0:14000003 13c:a9012569 278:f100951f 3b8:f90046a8 4f4:f900050a 634:d503201f 770:17ffffe8 8b0:f9400788 9ec:9400028d b2c:eb4812df c68:aa1603e0 da4:910c1af7 ee4:f9401668 1020:d503237f 1160:14000011 129c:8b08016b 13dc:00000000 1518:f9403288 1658:b4ffff40 1794:10fffc60 18d4:1400001a 1a10:adbf0fe2 1b4c:17ffffe6 1c8c:00000000 1dc8:940000bf 1f08:f0000003 2044:eb0102df 2184:4b0003e8 22c0:3940012a 2400:a9423c2e 253c:a93f1ca6 267c:d61f0220',
+              'sdk': '0:00000001 3fb00:39000840 7f600:39400508 bf100:f9400008 fec00:d50323ff 13e700:f9400108 17e200:91014108 1bdd00:f9400d16 1fd800:aa1403e1 23d300:eb0c013f 27ce00:2a0003f6 2bc904:5280005a 2fc404:1a99c399 33bf04:941191af 37ba04:9000532b 3bb504:2a0b03fc 3fb004:f900032a 43ab04:aa1403e0 47a604:f9429e9c 4ba104:a94457f6 4f9c04:d65f03c0 539708:f9400508 579208:7100017f 5b8d08:f900027f 5f8808:321e014a 638308:aa0003f5 677e08:a902aeaa 6b7908:aa1603e1 6f7408:4a080128 736f08:340000e0 776a08:91010109 7b650c:d61f0220',
+              'subsdk0': '0:00000001 5b2c:b9402be8 b658:d503237f 11184:900006a1 16cb0:f94023e0 1c7dc:aa1403e0 2230c:f942f276 27e38:36000060 2d964:7100113f 33490:aa1603e1 38fbc:f9400508 3eaec:b9410ee8 44618:b9403009 4a144:12003dad 4fc70:910002bf 5579c:1a81b252 5b2cc:f000060a 60df8:a940326b 66924:394133e8 6c450:4b0a010a 71f7c:1aca29aa 77aac:b4ffd940 7d5d8:f90163ff 83104:14000005 88c30:aa1803e0 8e75c:52800042 9428c:340001ad 99db8:540003e1 9f8e4:a94a4ff4 a5410:b90181e1 aaf3c:2a1f03e2 b0a6c:d61f0220',
+          }
+          cs=Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+          for mode in ('c','asm'):
+              total=collections.Counter()
+              for mod, raw in samples.items():
+                  counts=collections.Counter(); lifter=Lifter(0x8000000,mode)
+                  assert len(raw.split())==32
+                  for pair in raw.split():
+                      off,w=(int(x,16) for x in pair.split(':')); pc=0x8000000+off
+                      ins=next(cs.disasm(w.to_bytes(4,'little'),pc),None)
+                      mnemonic=ins.mnemonic if ins else 'undecoded'
+                      if w in (0,1): status='header_or_padding_candidate'; detail='not treated as executable'
+                      else:
+                          try:
+                              r=lifter.lift(w,pc); status='trap' if r.kind=='trap' else 'lifted'; detail=r.kind
+                          except Unsupported as e: status='unsupported'; detail=str(e)
+                          except Exception as e: status='error'; detail=repr(e)
+                      counts[status]+=1
+                      print(mode,mod,hex(off),hex(w),mnemonic,status,detail)
+                  total.update(counts); print('MODULE',mode,mod,dict(counts))
+              assert sum(total.values())==128
+              print('P17A SUMMARY',mode,dict(total))
+          print('P17A census complete; this census is separate from the ARM64 ELF verification and device register tests')
+          PYLIFT
+      - name: Assemble P13 V2 native runtime APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p probe/app/src/main/jniLibs/arm64-v8a probe/app/src/main/assets/licenses
+          cp "$RUNNER_TEMP/p9-native/"lib*.so probe/app/src/main/jniLibs/arm64-v8a/
+          cp "$RUNNER_TEMP/p9-native/licenses/"* probe/app/src/main/assets/licenses/
+          cd probe
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('app/build.gradle');s=p.read_text().replace("applicationId 'org.elliotnative.probe.p2'","applicationId 'org.elliotnative.p16d'").replace('minSdk 29','minSdk 35').replace('versionCode 3','versionCode 18').replace("versionName '0.3-probe'","versionName '0.16d-analysis'");p.write_text(s)
+          p=Path('app/src/main/AndroidManifest.xml');s=p.read_text().replace('Elliot Native P2','Elliot Native P17A').replace('android:exported="true"','android:exported="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden"');p.write_text(s)
+          p=Path('app/src/main/java/org/elliotnative/probe/MainActivity.java');s=p.read_text().replace('Elliot Native • P2','Elliot Native • P17A').replace('Teste gráfico Vulkan com Turnip: triângulo, Int64 e apresentação Android. Ainda não executa o jogo. Use somente ZIP confiável.','Teste do recompilador AoEr ARM64 e do runtime Turnip. Código sintético, sem conteúdo do jogo. Use somente ZIP confiável.').replace('Executando teste gráfico Vulkan. A imagem de teste pode aparecer brevemente.','Executando o teste CPU recompilado e o runtime AoEr. A superfície deve mostrar vermelho, verde e azul.').replace('Elliot P2','Elliot P17A').replace('p2-import','p13v2-import').replace('p2-vulkan','p13v2-vulkan').replace('"\\\\n\\\\n"+report','"\\n\\n"+report');p.write_text(s)
+          PY
+          cat > app/src/main/cpp/probe.c <<'NATIVEC'
+          #include <jni.h>
+          #define VK_USE_PLATFORM_ANDROID_KHR 1
+          #include <vulkan/vulkan.h>
+          #include <android/native_window_jni.h>
+          #include <adrenotools/driver.h>
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdarg.h>
+          static char out[45000];
+          static void add(const char *fmt,...){size_t n=strlen(out);va_list ap;va_start(ap,fmt);vsnprintf(out+n,sizeof out-n,fmt,ap);va_end(ap);}
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_MainActivity_nativeReport(JNIEnv *e,jclass cls,jstring hooks,jstring folder,jstring name,jobject surface){
+              (void)cls;static int once;if(once++)return (*e)->NewStringUTF(e,"Reabra o aplicativo antes de repetir.");
+              const char *h=(*e)->GetStringUTFChars(e,hooks,NULL),*d=(*e)->GetStringUTFChars(e,folder,NULL),*n=(*e)->GetStringUTFChars(e,name,NULL);
+              void *loader=NULL;
+              if(h&&d&&n)loader=adrenotools_open_libvulkan(RTLD_NOW,ADRENOTOOLS_DRIVER_CUSTOM,NULL,h,d,n,NULL,NULL);
+              if(h)(*e)->ReleaseStringUTFChars(e,hooks,h);if(d)(*e)->ReleaseStringUTFChars(e,folder,d);if(n)(*e)->ReleaseStringUTFChars(e,name,n);
+              if(!loader)return (*e)->NewStringUTF(e,"Turnip loader: FAIL");
+              add("Turnip loader: PASS\n");
+              PFN_vkGetInstanceProcAddr gipa=(PFN_vkGetInstanceProcAddr)dlsym(loader,"vkGetInstanceProcAddr");
+              if(!gipa){add("vkGetInstanceProcAddr: FAIL\n");goto done;}
+              void *sdl=dlopen("libSDL3.so",RTLD_NOW|RTLD_LOCAL);
+              if(!sdl){add("SDL3 dlopen: FAIL %s\n",dlerror());goto done;}
+              void *rt=dlopen("libaoer_runtime.so",RTLD_NOW|RTLD_LOCAL);
+              if(!rt){add("AoEr dlopen: FAIL %s\n",dlerror());goto done;}
+              add("SDL3 + AoEr dlopen: PASS\n");
+              int(*attach)(PFN_vkGetInstanceProcAddr,ANativeWindow*)=(int(*)(PFN_vkGetInstanceProcAddr,ANativeWindow*))dlsym(rt,"aoer_p11_attach");
+              int(*test)(char*,size_t)=(int(*)(char*,size_t))dlsym(rt,"aoer_p11_selftest");
+              void(*detach)(void)=(void(*)(void))dlsym(rt,"aoer_p11_detach");
+              size_t(*logs)(char*,size_t)=(size_t(*)(char*,size_t))dlsym(rt,"aoer_p11_log_copy");
+              if(!attach||!test||!detach||!logs){add("P11 runtime exports: FAIL\n");goto done;}
+              ANativeWindow *w=ANativeWindow_fromSurface(e,surface);
+              if(!w){add("Android window: FAIL\n");goto done;}
+              if(attach(gipa,w)){
+                  add("AoEr custom dispatch: PASS\n");
+                  setenv("AOER_PROBE_NO_NGX","1",1);setenv("AOER_VK_TEX_POOL_MIN","0",1);
+                  char result[2048]={0};int rc=test(result,sizeof result);add("%sResultado runtime + display: %s (%d)\n",result,rc?"FAIL":"PASS",rc);
+                  int cpu_rc=99;
+                  void *game=dlopen("libaoer_p13v2_fixture.so",RTLD_NOW|RTLD_LOCAL);
+                  if(!game){add("P13 V2 generated library: FAIL %s\n",dlerror());}
+                  else {
+                      int(*cpu_test)(char*,size_t)=(int(*)(char*,size_t))dlsym(game,"aoer_p13v2_cpu_test");
+                      if(!cpu_test){add("P13 V2 generated entry: FAIL %s\n",dlerror());}
+                      else {char cpu_report[4096]={0};cpu_rc=cpu_test(cpu_report,sizeof cpu_report);add("\n%s",cpu_report);}
+                  }
+                  int mem_rc=99;
+                  int(*mem_test)(char*,size_t)=(int(*)(char*,size_t))dlsym(rt,"aoer_p15_memory_test");
+                  if(rc==0&&cpu_rc==0&&mem_test){char mem_report[2048]={0};mem_rc=mem_test(mem_report,sizeof mem_report);add("%s",mem_report);}
+                  else add("P15 memory test skipped: prerequisite or export missing\n");
+                  add("Resultado P15: %s (runtime=%d, cpu=%d, memory=%d)\n",(rc==0&&cpu_rc==0&&mem_rc==0)?"PASS":"FAIL",rc,cpu_rc,mem_rc);
+                  char buf[32769]={0};logs(buf,sizeof buf);add("\nLog original AoEr:\n%s",buf);
+                  detach();
+              }else add("AoEr custom dispatch: FAIL\n");
+              ANativeWindow_release(w);
+              done:add("\nP15: regressao P14B + mem_init original com modulo sintetico. Reinicie o app antes de repetir. Nao inicia Elliot.\n");return (*e)->NewStringUTF(e,out);
+          }
+          #include <errno.h>
+          #include <sys/stat.h>
+          #include <stddef.h>
+          /* ABI of pack.h in the P9 source revision. */
+          typedef struct Pack Pack;
+          typedef struct { char *name; uint64_t offset, size, stored; int kind; uint32_t id; uint8_t codec; } PackEntry;
+          _Static_assert(sizeof(PackEntry)==48 && offsetof(PackEntry,codec)==40,"PackEntry ABI");
+          static void *rt, *sdl;
+          static int registered=0;
+          static char report[32768];
+          static size_t used;
+          static void nadd(const char *fmt, ...) {
+              if (used>=sizeof(report)-1) return;
+              va_list a; va_start(a,fmt); int n=vsnprintf(report+used,sizeof(report)-used,fmt,a); va_end(a);
+              if(n>0) used+=(size_t)n<sizeof(report)-used?(size_t)n:sizeof(report)-used-1;
+          }
+          static void nreset(void){used=0;report[0]=0;}
+          static int nload_rt(void){
+              if(!sdl) sdl=dlopen("libSDL3.so",RTLD_NOW|RTLD_LOCAL);
+              if(!sdl){nadd("SDL3 dlopen: FAIL: %s\n",dlerror());return 0;}
+              int (*ver)(void)=(int(*)(void))dlsym(sdl,"SDL_GetVersion");
+              if(!ver){nadd("SDL_GetVersion: FAIL\n");return 0;}
+              int v=ver(); nadd("SDL3 dlopen: PASS | %d.%d.%d\n",v/1000000,(v/1000)%1000,v%1000);
+              if(!rt) rt=dlopen("libaoer_runtime.so",RTLD_NOW|RTLD_LOCAL);
+              if(!rt){nadd("AoEr dlopen RTLD_NOW: FAIL: %s\n",dlerror());return 0;}
+              nadd("AoEr dlopen RTLD_NOW: PASS\n");
+              const char *version=(const char*)dlsym(rt,"rt_port_version");
+              if(version) nadd("AoEr runtime: %.32s\n",version);
+              const void *(*builtin)(void)=(const void*(*)(void))dlsym(rt,"rt_game_builtin");
+              if(builtin) nadd("Codigo do jogo embutido: %s\n",builtin()?"SIM":"NAO (esperado na P10B)");
+              return 1;
+          }
+          // Adapted from LAS Recomp runtime/loader.c @ da35b83 (MIT, Copyright (c) 2026 Peiikai) and MacNativeGames
+          // games/totk/runtime/loader.c and scripts/prepare_runtime.py @ b75be8c (MIT, Copyright (c) 2026 MacNativeGames
+          // contributors).
+          // Shared by NSO segments and NUP codec 2.
+          
+          #include <stdint.h>
+          #include <string.h>
+          
+          static size_t p16_lz4(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen) {
+              const uint8_t *s = src, *se = src + srclen;
+              uint8_t *d = dst, *de = dst + dstlen;
+              while (s < se) {
+                  uint8_t tok = *s++;
+                  size_t lit = tok >> 4;
+                  if (lit == 15) { uint8_t b; do { if (s >= se) return 0; b = *s++; lit += b; } while (b == 255); }
+                  if ((size_t)(de - d) < lit || (size_t)(se - s) < lit) return 0;
+                  memcpy(d, s, lit);
+                  d += lit;
+                  s += lit;
+                  if (s >= se) break;
+                  if (se - s < 2) return 0;
+                  size_t off = s[0] | (s[1] << 8);
+                  s += 2;
+                  size_t ml = tok & 15;
+                  if (ml == 15) { uint8_t b; do { if (s >= se) return 0; b = *s++; ml += b; } while (b == 255); }
+                  ml += 4;
+                  if (!off || off > (size_t)(d - dst) || (size_t)(de - d) < ml) return 0;
+                  uint8_t *m = d - off;
+                  while (ml--) *d++ = *m++;
+              }
+              return (size_t)(d - dst);
+          }
+          
+          
+          #include "p16d_sha256.h"
+          #include "p16d_sha256.c"
+          static uint32_t p16u32(const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;}
+          static uint64_t p16u64(const uint8_t *p){uint64_t v;memcpy(&v,p,8);return v;}
+          static int p16range(uint64_t o,uint64_t n,uint64_t size){return o<=size && n<=size-o;}
+          static int p17_control(uint32_t w){
+              return (w&0x7c000000u)==0x14000000u || (w&0xff000000u)==0x54000000u ||
+                     (w&0x7e000000u)==0x34000000u || (w&0x7e000000u)==0x36000000u ||
+                     (w&0xfe000000u)==0xd6000000u || (w&0xff000000u)==0xd4000000u;
+          }
+          static void p17_rtld_candidates(const uint8_t *text,size_t len){
+              size_t n=len/4; if(n<16 || n>16384)return;
+              uint8_t *seed=calloc(n,1);if(!seed)return;
+              for(size_t i=0;i<n;i++){
+                  uint32_t w=p16u32(text+4*i);
+                  if((w&0xfc000000u)==0x94000000u){int64_t delta=w&0x03ffffffu;if(delta&0x02000000)delta-=0x04000000;int64_t t=(int64_t)i+delta;if(t>=0&&(uint64_t)t<n)seed[t]=1;}
+              }
+              nadd("P17A RTLD_ENTRY:");for(size_t i=0;i<16;i++)nadd(" %08x",p16u32(text+4*i));nadd("\n");
+              unsigned found=0; size_t until=0;
+              for(size_t i=0;i<n && found<8;i++){
+                  if(!seed[i] || i<until)continue;
+                  size_t j=i; int complete=0;
+                  for(;j<n && j-i<64;j++){
+                      uint32_t w=p16u32(text+4*j);
+                      if(j>i && seed[j])break;
+                      if((w&0xfffffc1fu)==0xd65f0000u){complete=(j>i);break;}
+                      if(w==0 || w==1 || p17_control(w))break;
+                  }
+                  if(!complete)continue;
+                  nadd("P17A RTLD_LEAF start=%zx end=%zx words=%zu:",i*4,(j+1)*4,j-i+1);
+                  for(size_t k=i;k<=j;k++)nadd(" %08x",p16u32(text+4*k));nadd("\n");
+                  found++;until=j+1;
+              }
+              nadd("P17A RTLD candidates=%u (BL target + straight-line RET; boundaries not verified; no execution)\n",found);
+              free(seed);
+          }
+          static int p16analyze(const uint8_t *raw,size_t len,const char *name){
+              uint32_t f[3],v[3],d[3],z[3],flags=p16u32(raw+12);uint64_t end=0;
+              for(int j=0;j<3;j++){f[j]=p16u32(raw+16+j*16);v[j]=p16u32(raw+20+j*16);d[j]=p16u32(raw+24+j*16);z[j]=p16u32(raw+96+j*4);if(!p16range(f[j],z[j],len)||!d[j]||(!(flags&(1u<<j))&&z[j]!=d[j]))return 0;uint64_t e=(uint64_t)v[j]+d[j];if(e>end)end=e;}
+              if(end>256ull*1024*1024||d[0]<8)return 0;
+              uint8_t *img=calloc(1,(size_t)end);if(!img)return 0;int ok=0;
+              for(int j=0;j<3;j++){if(flags&(1u<<j)){if(p16_lz4(raw+f[j],z[j],img+v[j],d[j])!=d[j])goto cleanup;}else memcpy(img+v[j],raw+f[j],d[j]);}
+              nadd("LZ4 segments: PASS (3/3)\n");
+              if(len<256)goto cleanup;
+              int verified=0, skipped=0, bad=0;
+              for(int j=0;j<3;j++){
+                  if(!(flags&(1u<<(j+3)))){skipped++;continue;}
+                  uint8_t digest[32];sha256(img+v[j],d[j],digest);
+                  if(memcmp(digest,raw+0xa0+32*j,32))bad++;else verified++;
+              }
+              nadd("P17A SHA256: verified=%d skipped=%d mismatch=%d\n",verified,skipped,bad);
+              if(bad)goto cleanup;
+              if(!strcmp(name,"rtld") && verified==3) p17_rtld_candidates(img+v[0],d[0]);
+              nadd("P17A SAMPLE:");
+              for(unsigned j=0;j<32 && d[0]>=4;j++){
+                  uint64_t off=((uint64_t)(d[0]/4-1)*j/31)*4;
+                  nadd(" %llx:%08x",(unsigned long long)(v[0]+off),p16u32(img+v[0]+off));
+              }
+              nadd("\n");
+              uint64_t mod=p16u32(img+v[0]+4);if(!p16range(mod,28,end)||memcmp(img+mod,"MOD0",4)){nadd("MOD0: FAIL\n");goto cleanup;}
+              int64_t dyn=(int64_t)mod+(int32_t)p16u32(img+mod+4);if(dyn<0||!p16range(dyn,16,end))goto cleanup;
+              nadd("MOD0: PASS offset=%#llx dynamic=%#llx\n",(unsigned long long)mod,(unsigned long long)dyn);
+              uint64_t str=0,strsz=0,sym=0,hash=0,gnu=0,needed[128],nn=0,rela=0,plt=0,relr=0;int term=0;
+              for(uint64_t o=dyn;p16range(o,16,end);o+=16){uint64_t t=p16u64(img+o),a=p16u64(img+o+8);if(!t){term=1;break;}switch(t){case 1:if(nn<128)needed[nn++]=a;break;case 4:hash=a;break;case 5:str=a;break;case 6:sym=a;break;case 10:strsz=a;break;case 8:rela=a;break;case 2:plt=a;break;case 35:relr=a;break;case 0x6ffffef5:gnu=a;break;}}
+              if(!term)goto cleanup;
+              uint64_t count=0;if(hash&&p16range(hash,8,end))count=p16u32(img+hash+4);else if(gnu&&p16range(gnu,16,end)){uint64_t nb=p16u32(img+gnu),first=p16u32(img+gnu+4),bloom=p16u32(img+gnu+8),b=gnu+16+bloom*8,last=0;if(p16range(b,nb*4,end)){for(uint64_t i=0;i<nb;i++){uint32_t x=p16u32(img+b+i*4);if(x>last)last=x;}if(last<first)count=first;else{uint64_t c=b+nb*4+(last-first)*4;while(p16range(c,4,end)){if(p16u32(img+c)&1){count=last+1;break;}c+=4;last++;}}}}
+              uint64_t imports=0,exports=0;if(count&&sym&&count<=end/24&&p16range(sym,count*24,end)){for(uint64_t i=0;i<count;i++){const uint8_t *a=img+sym+i*24;if(p16u32(a)){if(a[6]||a[7])exports++;else imports++;}}}else count=0;
+              nadd("Dynamic: PASS | symbols=%llu imports=%llu exports=%llu | RELA bytes=%llu PLT bytes=%llu RELR bytes=%llu\n",(unsigned long long)count,(unsigned long long)imports,(unsigned long long)exports,(unsigned long long)rela,(unsigned long long)plt,(unsigned long long)relr);
+              for(uint64_t i=0;i<nn;i++){if(str&&needed[i]<strsz&&p16range(str,strsz,end)){const char *a=(const char*)img+str+needed[i];size_t n=strsz-needed[i];if(memchr(a,0,n))nadd("NEEDED: %.120s\n",a);}}
+              uint64_t bl=0,b=0,ret=0,svc=0;for(uint64_t i=0;i+4<=d[0];i+=4){uint32_t w=p16u32(img+v[0]+i);bl+=(w&0xfc000000u)==0x94000000u;b+=(w&0xfc000000u)==0x14000000u;ret+=(w&0xfffffc1fu)==0xd65f0000u;svc+=(w&0xffe0001fu)==0xd4000001u;}
+              nadd("ARM64 raw words=%u | BL=%llu B=%llu RET=%llu SVC=%llu (heuristic, not disassembly)\n",d[0]/4,(unsigned long long)bl,(unsigned long long)b,(unsigned long long)ret,(unsigned long long)svc);ok=1;
+          cleanup:free(img);return ok;
+          }
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_NsoActivity_nativeNup(JNIEnv *e,jclass c,jint fd){
+              (void)c;nreset();if(!nload_rt())goto done;
+              if(registered){nadd("Reabra o app para selecionar outro NUP.\n");goto done;}
+              Pack *(*open_pack)(const char*)=(Pack*(*)(const char*))dlsym(rt,"pack_open");
+              size_t (*entries)(Pack*,int,const PackEntry**)=(size_t(*)(Pack*,int,const PackEntry**))dlsym(rt,"pack_entries");
+              int (*read_at)(Pack*,const PackEntry*,uint64_t,void*,uint64_t)=(int(*)(Pack*,const PackEntry*,uint64_t,void*,uint64_t))dlsym(rt,"pack_read_at");
+              uint8_t *(*read_whole)(Pack*,const PackEntry*)=(uint8_t*(*)(Pack*,const PackEntry*))dlsym(rt,"pack_read_whole");
+              if(!open_pack||!entries||!read_at||!read_whole){nadd("Simbolos do leitor original: FAIL\n");goto done;}
+              nadd("Simbolos do leitor original: PASS\n");
+              struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)){nadd("NUP nao e arquivo regular acessivel\n");goto done;}
+              int (*register_fd)(int)=(int(*)(int))dlsym(rt,"plat_android_register_nup_fd");
+              if(!register_fd){nadd("Adaptador SAF original: FAIL simbolo ausente\n");goto done;}
+              if(!register_fd(fd)){nadd("SAF fd autorizado: FAIL errno=%d\n",errno);goto done;}
+              registered=1;
+              nadd("SAF fd autorizado (dup, somente leitura): PASS\n");
+              Pack *p=open_pack("/__elliot_saf__/game.nup");if(!p){nadd("AoEr pack_open: FAIL (consulte logcat)\n");goto done;}
+              nadd("AoEr pack_open: PASS\n");
+              const PackEntry *ex=NULL,*rom=NULL;size_t nx=entries(p,0,&ex),nr=entries(p,1,&rom);
+              nadd("ExeFS: %zu arquivos | RomFS: %zu arquivos\n",nx,nr);
+              int main_ok=0, valid=0, invalid=0, analyzed=0;
+              for(size_t i=0;i<nx;i++){
+                  const PackEntry *m=&ex[i];
+                  nadd("ExeFS: %.120s | %llu bytes | codec %u\n",m->name,(unsigned long long)m->size,(unsigned)m->codec);
+                  if(m->size<256)continue;
+                  uint8_t h[256]; int ok=0;
+                  if(m->kind==0||m->kind==2)ok=read_at(p,m,0,h,sizeof h);
+                  else if(m->size<=128ull*1024*1024 && m->stored<=128ull*1024*1024){uint8_t *buf=read_whole(p,m);if(buf){memcpy(h,buf,sizeof h);free(buf);ok=1;}}
+                  if(!ok){nadd("Header unreadable or over limit\n");if(!strcmp(m->name,"main"))invalid++;continue;}
+                  if(memcmp(h,"NSO0",4))continue;
+                  uint32_t flags,bss;memcpy(&flags,h+12,4);memcpy(&bss,h+60,4);
+                  char id[65];for(int j=0;j<32;j++)snprintf(id+2*j,3,"%02x",h[64+j]);
+                  nadd("NSO %.120s | build ID %s | flags %#x | BSS %u\n",m->name,id,flags,bss);
+                  int bounds=1;const char *names[]={"text","rodata","data"};
+                  for(int j=0;j<3;j++){
+                      uint32_t f,v,d,z;memcpy(&f,h+16+j*16,4);memcpy(&v,h+20+j*16,4);memcpy(&d,h+24+j*16,4);memcpy(&z,h+96+j*4,4);
+                      if((uint64_t)f+z>m->size || (!(flags&(1u<<j))&&z!=d))bounds=0;
+                      nadd("  %s file=%#x guest=%#x decoded=%u stored=%u compressed=%u\n",names[j],f,v,d,z,(flags>>j)&1);
+                  }
+                  nadd("Segment bounds: %s\n",bounds?"PASS":"FAIL");valid+=bounds;invalid+=!bounds;
+                  if(bounds && m->size<=128ull*1024*1024){uint8_t *raw=read_whole(p,m);if(raw){int a=p16analyze(raw,(size_t)m->size,m->name);analyzed+=a;nadd("P17A module analysis: %s\n",a?"PASS":"FAIL");free(raw);}else nadd("P17A read whole: FAIL\n");}
+                  if(!strcmp(m->name,"main"))main_ok=bounds&&!strncmp(id,"31f9455b517fe836",16);
+              }
+              nadd("P17A NSO headers valid=%d invalid=%d | expected main=%s\n",valid,invalid,main_ok?"PASS":"FAIL");
+              nadd("Resultado P17A inventory: %s\n",main_ok&&valid&&!invalid?"PASS":"FAIL");
+              nadd("Resultado P17A analysis: %s | modules=%d/%d\n",main_ok&&valid==4&&!invalid&&analyzed==valid?"PASS":"FAIL",analyzed,valid);
+              nadd("SHA256 checked when flagged. RTLD leaf candidates are diagnostic only. Full module coverage, symbol resolution and game execution not tested.\n");
+          done:return (*e)->NewStringUTF(e,report);
+          }
+          NATIVEC
+          cp ../p3/AoEr-main/runtime/core/base/sha256.h app/src/main/cpp/p16d_sha256.h
+          sed 's/"sha256.h"/"p16d_sha256.h"/' ../p3/AoEr-main/runtime/core/base/sha256.c > app/src/main/cpp/p16d_sha256.c
+          python3 - <<'P16MAN'
+          from pathlib import Path
+          p=Path('app/src/main/AndroidManifest.xml');s=p.read_text();assert '</application>' in s
+          p.write_text(s.replace('</application>', '<activity android:name="org.elliotnative.probe.NsoActivity" android:label="Elliot P17A NSO" android:process=":nso" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>'))
+          P16MAN
+          cat > app/src/main/java/org/elliotnative/probe/NsoActivity.java <<'P16JAVA'
+          package org.elliotnative.probe;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.*;
+          import android.os.ParcelFileDescriptor;
+          import android.widget.*;
+          public class NsoActivity extends Activity {
+              static native String nativeNup(int fd);
+              TextView output; Button pick;
+              public void onCreate(Bundle b){super.onCreate(b);
+                  LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(24,64,24,24);
+                  pick=new Button(this);pick.setText("Selecionar NUP autorizado");l.addView(pick);
+                  Button copy=new Button(this);copy.setText("Copiar relatorio");l.addView(copy);
+                  ScrollView sc=new ScrollView(this);output=new TextView(this);output.setTextIsSelectable(true);sc.addView(output);l.addView(sc,new LinearLayout.LayoutParams(-1,0,1));setContentView(l);
+                  pick.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,1);});
+                  copy.setOnClickListener(v->{ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);cm.setPrimaryClip(ClipData.newPlainText("P17A",output.getText()));});
+              }
+              protected void onActivityResult(int r,int c,Intent d){super.onActivityResult(r,c,d);if(r!=1||c!=RESULT_OK||d==null||d.getData()==null)return;
+                  pick.setEnabled(false);output.setText("Analisando NSO...");new Thread(()->{String t;
+                      try(ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(d.getData(),"r")){System.loadLibrary("elliotprobe");if(fd==null)throw new IllegalStateException("fd null");t=nativeNup(fd.getFd());}catch(Throwable e){t="FAIL: "+e;}
+                      final String result=t;runOnUiThread(()->output.setText(result));}).start();
+              }
+          }
+          P16JAVA
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+      - name: Build Elliot Native P17A
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd probe
+          gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/p13v2-build.log"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P17A.apk"
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('Elliot-Native-P17A.apk') as z:
+              for n in ('libSDL3.so','libaoer_runtime.so','libaoer_p13v2_fixture.so','libelliotprobe.so','libhook_impl.so','libmain_hook.so','libfile_redirect_hook.so','libgsl_alloc_hook.so'):
+                  assert z.getinfo('lib/arm64-v8a/'+n).file_size>0,n
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Elliot-Native-P17A-APK
+          path: Elliot-Native-P17A.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P17A-build-log
+          path: p13v2-build.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P17A-runtime-report
+          path: p9-report/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P17A-recompiler-report
+          path: p13v2-report/
+          if-no-files-found: warn
