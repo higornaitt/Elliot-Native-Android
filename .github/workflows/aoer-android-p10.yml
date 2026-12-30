@@ -1,0 +1,215 @@
+name: Elliot P10 - Native runtime on Android
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install Android tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+      - name: Assemble P10 source and verified P9 libraries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          unzip -q Elliot_Native_Android_P0.zip -d p10
+          unzip -q AoEr-P9-native-libraries.zip -d p9-native
+          (cd p9-native && printf '%s\n' '4484842c5cdb17828e317cd280e40474127539575cb332e10c7bb6cf0e711852  libaoer_runtime.so' '46e2a09c7a2d25b0b484cfc87f47f08f69eb807230b3c01e050e44cc0595941d  libSDL3.so' | sha256sum -c -)
+          mkdir -p p10/app/src/main/jniLibs/arm64-v8a p10/app/src/main/assets/licenses
+          cp p9-native/libaoer_runtime.so p9-native/libSDL3.so p10/app/src/main/jniLibs/arm64-v8a/
+          cp p9-native/licenses/* p10/app/src/main/assets/licenses/
+          cd p10
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('app/build.gradle')
+          s=p.read_text().replace("applicationId 'org.elliotnative.probe'", "applicationId 'org.elliotnative.p10'").replace('minSdk 29','minSdk 35').replace('versionCode 1','versionCode 10').replace("versionName '0.1-probe'", "versionName '0.10-runtime'")
+          assert "applicationId 'org.elliotnative.p10'" in s and 'minSdk 35' in s
+          p.write_text(s)
+          p=Path('app/src/main/AndroidManifest.xml')
+          s=p.read_text().replace('Elliot Native Probe','Elliot Native P10').replace('android:exported="true"','android:exported="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden"')
+          p.write_text(s)
+          PYCODE
+          cat > app/src/main/cpp/CMakeLists.txt <<'CMAKEFILE'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(elliotprobe C)
+          add_library(elliotprobe SHARED probe.c)
+          set_target_properties(elliotprobe PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+          target_compile_options(elliotprobe PRIVATE -O2 -Wall -Wextra)
+          target_link_libraries(elliotprobe PRIVATE dl)
+          CMAKEFILE
+          cat > app/src/main/cpp/probe.c <<'NATIVEC'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <stdarg.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          #include <errno.h>
+
+          /* ABI of pack.h in the P9 source revision. */
+          typedef struct Pack Pack;
+          typedef struct { char *name; uint64_t offset, size, stored; int kind; uint32_t id; uint8_t codec; } PackEntry;
+          _Static_assert(sizeof(PackEntry)==48 && offsetof(PackEntry,codec)==40,"PackEntry ABI");
+          static void *rt, *sdl;
+          static int held_fd=-1;
+          static char report[8192];
+          static size_t used;
+          static void add(const char *fmt, ...) {
+              if (used>=sizeof(report)-1) return;
+              va_list a; va_start(a,fmt); int n=vsnprintf(report+used,sizeof(report)-used,fmt,a); va_end(a);
+              if(n>0) used+=(size_t)n<sizeof(report)-used?(size_t)n:sizeof(report)-used-1;
+          }
+          static void reset(void){used=0;report[0]=0;}
+          static int load_rt(void){
+              if(!sdl) sdl=dlopen("libSDL3.so",RTLD_NOW|RTLD_LOCAL);
+              if(!sdl){add("SDL3 dlopen: FAIL: %s\n",dlerror());return 0;}
+              int (*ver)(void)=(int(*)(void))dlsym(sdl,"SDL_GetVersion");
+              if(!ver){add("SDL_GetVersion: FAIL\n");return 0;}
+              int v=ver(); add("SDL3 dlopen: PASS | %d.%d.%d\n",v/1000000,(v/1000)%1000,v%1000);
+              if(!rt) rt=dlopen("libaoer_runtime.so",RTLD_NOW|RTLD_LOCAL);
+              if(!rt){add("AoEr dlopen RTLD_NOW: FAIL: %s\n",dlerror());return 0;}
+              add("AoEr dlopen RTLD_NOW: PASS\n");
+              const char *version=(const char*)dlsym(rt,"rt_port_version");
+              if(version) add("AoEr runtime: %.32s\n",version);
+              const void *(*builtin)(void)=(const void*(*)(void))dlsym(rt,"rt_game_builtin");
+              if(builtin) add("Codigo do jogo embutido: %s\n",builtin()?"SIM":"NAO (esperado na P10)");
+              return 1;
+          }
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_MainActivity_nativeReport(JNIEnv *e,jclass c){
+              (void)c;reset();load_rt();add("P10: nao inicia SDL video, Vulkan ou gameplay.\n");return (*e)->NewStringUTF(e,report);
+          }
+          JNIEXPORT jstring JNICALL Java_org_elliotnative_probe_MainActivity_nativeNup(JNIEnv *e,jclass c,jint fd){
+              (void)c;reset();if(!load_rt())goto done;
+              if(held_fd>=0){add("Reabra o app para selecionar outro NUP.\n");goto done;}
+              Pack *(*open_pack)(const char*)=(Pack*(*)(const char*))dlsym(rt,"pack_open");
+              size_t (*entries)(Pack*,int,const PackEntry**)=(size_t(*)(Pack*,int,const PackEntry**))dlsym(rt,"pack_entries");
+              int (*read_at)(Pack*,const PackEntry*,uint64_t,void*,uint64_t)=(int(*)(Pack*,const PackEntry*,uint64_t,void*,uint64_t))dlsym(rt,"pack_read_at");
+              uint8_t *(*read_whole)(Pack*,const PackEntry*)=(uint8_t*(*)(Pack*,const PackEntry*))dlsym(rt,"pack_read_whole");
+              if(!open_pack||!entries||!read_at||!read_whole){add("Simbolos do leitor original: FAIL\n");goto done;}
+              add("Simbolos do leitor original: PASS\n");
+              struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)){add("NUP nao e arquivo regular acessivel\n");goto done;}
+              held_fd=fcntl(fd,F_DUPFD_CLOEXEC,0); if(held_fd<0){add("dup: FAIL errno=%d\n",errno);goto done;}
+              char path[64];snprintf(path,sizeof path,"/proc/self/fd/%d",held_fd);
+              int t=open(path,O_RDONLY|O_CLOEXEC);if(t<0){add("Reabertura SAF: FAIL errno=%d\n",errno);close(held_fd);held_fd=-1;goto done;}close(t);
+              add("Reabertura SAF somente leitura: PASS\n");
+              Pack *p=open_pack(path);if(!p){add("AoEr pack_open: FAIL (consulte logcat)\n");close(held_fd);held_fd=-1;goto done;}
+              add("AoEr pack_open: PASS\n");
+              const PackEntry *ex=NULL,*rom=NULL;size_t nx=entries(p,0,&ex),nr=entries(p,1,&rom);
+              add("ExeFS: %zu arquivos | RomFS: %zu arquivos\n",nx,nr);
+              const PackEntry *main=NULL;
+              for(size_t i=0;i<nx;i++){
+                  if(i<32)add("ExeFS: %.120s | %llu bytes | codec %u\n",ex[i].name,(unsigned long long)ex[i].size,(unsigned)ex[i].codec);
+                  if(!strcmp(ex[i].name,"main"))main=&ex[i];
+              }
+              if(!main||main->size<0x48){add("ExeFS/main ausente ou curto: FAIL\n");goto done;}
+              uint8_t h[0x48];int ok=0;
+              if(main->kind==0||main->kind==2)ok=read_at(p,main,0,h,sizeof h);
+              else if(main->size<=128ull*1024*1024 && main->stored<=128ull*1024*1024){uint8_t *b=read_whole(p,main);if(b){memcpy(h,b,sizeof h);free(b);ok=1;}}
+              else{add("main comprimido excede limite de leitura P10 (128 MiB).\n");goto done;}
+              if(!ok){add("Leitura real ExeFS/main: FAIL\n");goto done;}
+              add("Leitura real ExeFS/main: PASS\n");
+              if(memcmp(h,"NSO0",4)){add("Magic NSO0: FAIL\n");goto done;}
+              add("Magic NSO0: PASS\n");char id[17];for(int i=0;i<8;i++)snprintf(id+2*i,3,"%02x",h[0x40+i]);
+              add("Build ID: %s\nElliot 1.1.0 suportado pelo AoEr: %s\n",id,!strcmp(id,"31f9455b517fe836")?"PASS":"FAIL (versao diferente)");
+              add("RomFS esperado pelo AoEr: 14 arquivos; resultado: %s\n",nr==14?"PASS":"DIFERENTE (investigar)");
+              add("Nao verificamos hashes de todos os arquivos nem executamos o jogo.\n");
+          done:return (*e)->NewStringUTF(e,report);
+          }
+          NATIVEC
+          cat > app/src/main/java/org/elliotnative/probe/MainActivity.java <<'JAVAFILE'
+          package org.elliotnative.probe;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Intent;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.os.ParcelFileDescriptor;
+          import android.os.Build;
+          import android.widget.*;
+          import java.io.*;
+          import java.nio.channels.FileChannel;
+
+          public class MainActivity extends Activity {
+              static native String nativeReport();
+              static native String nativeNup(int fd);
+              TextView output; Button pick; String base="";
+              @Override public void onCreate(Bundle b){
+                  super.onCreate(b);
+                  LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(24,64,24,24);
+                  TextView title=new TextView(this);title.setText("Elliot Native • P10");title.setTextSize(25);l.addView(title);
+                  TextView note=new TextView(this);note.setText("Runtime AoEr real + leitura do executável. Ainda não joga.");l.addView(note);
+                  pick=new Button(this);pick.setText("Selecionar NUP (somente leitura)");l.addView(pick);pick.setEnabled(false);
+                  Button copy=new Button(this);copy.setText("Copiar relatório");l.addView(copy);
+                  ScrollView scroll=new ScrollView(this);output=new TextView(this);output.setTextIsSelectable(true);output.setTextSize(14);scroll.addView(output);l.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(l);
+                  output.setText("Carregando bibliotecas P9...");
+                  new Thread(()->{String r;boolean ready=false;
+                      try{System.loadLibrary("elliotprobe");r=nativeReport();ready=r.contains("AoEr dlopen RTLD_NOW: PASS");}catch(Throwable e){r="Carregamento JNI: FAIL: "+e;}
+                      final String text="Android "+Build.VERSION.RELEASE+" | "+Build.MODEL+"\n\n"+r;final boolean ok=ready;
+                      runOnUiThread(()->{base=text;output.setText(text);pick.setEnabled(ok);});}).start();
+                  pick.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,1);});
+                  copy.setOnClickListener(v->{ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);cm.setPrimaryClip(ClipData.newPlainText("Elliot P10",output.getText()));});
+              }
+              @Override protected void onActivityResult(int request,int result,Intent data){
+                  super.onActivityResult(request,result,data);
+                  if(request!=1||result!=RESULT_OK||data==null||data.getData()==null)return;
+                  pick.setEnabled(false);output.setText(base+"\nLendo NUP com AoEr...");
+                  new Thread(()->{String text;
+                      try(ParcelFileDescriptor p=getContentResolver().openFileDescriptor(data.getData(),"r")){
+                          if(p==null)throw new IOException("Arquivo indisponível");
+                          // Duplicate for the Java header check so the native reader keeps the original descriptor.
+                          try(FileInputStream f=new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(p.getFileDescriptor()))){
+                              FileChannel ch=f.getChannel();
+                              String meta=NupHeader.inspect((off,b)->{while(b.hasRemaining()){int n=ch.read(b,off);if(n<=0)throw new EOFException();off+=n;}},ch.size());
+                              text=meta+"\n"+(meta.contains("ID do Elliot encontrado: SIM")?nativeNup(p.getFd()):"NUP não corresponde ao Elliot; não analisado.");
+                          }
+                      }catch(Throwable e){text="NUP: FAIL: "+e;}
+                      final String r=text;runOnUiThread(()->output.setText(base+"\n"+r+"\nFeche e reabra o app para repetir o teste."));
+                  }).start();
+              }
+          }
+          JAVAFILE
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+      - name: Build P10 APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd p10
+          gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/p10-build.log"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Elliot-Native-P10.apk"
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PYCODE'
+          import zipfile
+          with zipfile.ZipFile('Elliot-Native-P10.apk') as z:
+              for lib in ('libaoer_runtime.so','libSDL3.so','libelliotprobe.so'):
+                  n='lib/arm64-v8a/'+lib
+                  assert z.getinfo(n).file_size > 0
+                  print(n,z.getinfo(n).file_size)
+          PYCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Elliot-Native-P10-APK
+          path: Elliot-Native-P10.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P10-build-log
+          path: p10-build.log
+          if-no-files-found: ignore
